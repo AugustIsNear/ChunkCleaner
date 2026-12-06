@@ -9,12 +9,15 @@ import com.August.chunkcleaner.web.RegionChunkData;
 import com.August.chunkcleaner.web.WebServerManager;
 import ca.spottedleaf.concurrentutil.util.Priority;
 import ca.spottedleaf.moonrise.patches.chunk_system.io.MoonriseRegionFileIO;
+import net.minecraft.nbt.CompoundTag;
+import net.minecraft.server.dedicated.DedicatedServer;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.chunk.storage.RegionFileStorage;
 import org.bukkit.Bukkit;
 import org.bukkit.World;
 import org.bukkit.command.CommandSender;
+import org.bukkit.craftbukkit.CraftServer;
 import org.bukkit.craftbukkit.CraftWorld;
 import org.bukkit.util.Vector;
 
@@ -53,6 +56,10 @@ public class ChunkProcessor {
     private final AtomicLong currentCycleCandidates = new AtomicLong(0);
     private final AtomicLong currentCycleDeleted = new AtomicLong(0);
     private final AtomicLong currentCycleSkipped = new AtomicLong(0);
+    private final AtomicLong skipInUse = new AtomicLong(0);
+    private final AtomicLong skipChanged = new AtomicLong(0);
+    private final AtomicLong skipIoBusy = new AtomicLong(0);
+    private final AtomicLong skipError = new AtomicLong(0);
     private volatile long startTimeMs = 0;
     private volatile boolean isDryRunCurrent = false;
     private volatile String currentPhase = "IDLE";
@@ -147,22 +154,91 @@ public class ChunkProcessor {
         } catch (Throwable ignored) {}
     }
 
+
+    private static final MoonriseRegionFileIO.RegionFileType[] ALL_IO_TYPES = MoonriseRegionFileIO.RegionFileType.values();
+    /** Marker for "chunk data has no InhabitedTime": never delete such a chunk. */
+    private static final long UNKNOWN_INHABITED_TIME = Long.MAX_VALUE;
+    private static final int REVALIDATE_WINDOW = 64;
+
+    /**
+     * Must run on the thread that owns the chunk (Folia region scheduler). True only when the chunk is not
+     * loaded, has no chunk holder (no ticket, not loading or generating) and has no pending chunk, entity or
+     * POI I/O task. Any error counts as "not safe".
+     */
+    private enum Safety { SAFE, IN_USE, IO_BUSY, ERROR }
+
+    private static Safety checkChunkSafeToDelete(World world, ServerLevel serverLevel, int chunkX, int chunkZ) {
+        try {
+            if (world.isChunkLoaded(chunkX, chunkZ)) {
+                return Safety.IN_USE;
+            }
+            if (serverLevel.getChunkSource().chunkMap.getUpdatingChunkIfPresent(ChunkPos.pack(chunkX, chunkZ)) != null) {
+                return Safety.IN_USE;
+            }
+            for (MoonriseRegionFileIO.RegionFileType type : ALL_IO_TYPES) {
+                if (MoonriseRegionFileIO.getPriority(serverLevel, chunkX, chunkZ, type) != Priority.COMPLETING) {
+                    return Safety.IO_BUSY;
+                }
+            }
+            return Safety.SAFE;
+        } catch (Throwable t) {
+            return Safety.ERROR;
+        }
+    }
+
     private static boolean isChunkSafeToDelete(World world, ServerLevel serverLevel, int chunkX, int chunkZ) {
-        if (world == null || world.isChunkLoaded(chunkX, chunkZ)) {
-            return false;
+        return checkChunkSafeToDelete(world, serverLevel, chunkX, chunkZ) == Safety.SAFE;
+    }
+
+    /**
+     * Reads the chunk's current data through the server's own I/O system (so pending saves and buffered
+     * B_Linear data are included). Completes with null when the chunk no longer exists.
+     */
+    private static CompletableFuture<Long> readCurrentInhabitedTime(ServerLevel level, int chunkX, int chunkZ) {
+        CompletableFuture<Long> result = new CompletableFuture<>();
+        try {
+            MoonriseRegionFileIO.loadDataAsync(level, chunkX, chunkZ, MoonriseRegionFileIO.RegionFileType.CHUNK_DATA,
+                    (tag, thr) -> {
+                        if (thr != null) {
+                            result.completeExceptionally(thr);
+                        } else if (tag == null) {
+                            result.complete(null);
+                        } else {
+                            result.complete(inhabitedTimeOf(tag));
+                        }
+                    }, false, Priority.LOW);
+        } catch (Throwable t) {
+            result.completeExceptionally(t);
         }
-        if (serverLevel != null) {
-            try {
-                if (serverLevel.getChunkSource().chunkMap.getUpdatingChunkIfPresent(ChunkPos.pack(chunkX, chunkZ)) != null) {
-                    return false;
-                }
-                if (MoonriseRegionFileIO.getPriority(serverLevel, chunkX, chunkZ, MoonriseRegionFileIO.RegionFileType.CHUNK_DATA)
-                        != Priority.COMPLETING) {
-                    return false;
-                }
-            } catch (Throwable ignored) {}
+        return result;
+    }
+
+    private static long inhabitedTimeOf(CompoundTag tag) {
+        Optional<Long> value = tag.getLong("InhabitedTime");
+        if (value.isEmpty()) {
+            value = tag.getCompound("Level").flatMap(level -> level.getLong("InhabitedTime"));
         }
-        return true;
+        return value.orElse(UNKNOWN_INHABITED_TIME);
+    }
+
+    /** Schedules deletion of the chunk's terrain, entity and POI data through the server's I/O queue. */
+    private static void scheduleDeleteAllData(ServerLevel level, int chunkX, int chunkZ) {
+        for (MoonriseRegionFileIO.RegionFileType type : ALL_IO_TYPES) {
+            MoonriseRegionFileIO.scheduleSave(level, chunkX, chunkZ, null, type, Priority.NORMAL);
+        }
+    }
+
+    /** Waits (bounded) until the I/O tasks of the given chunks have finished. */
+    private static void waitForIo(ServerLevel level, List<long[]> chunks, long timeoutMs) {
+        long deadline = System.currentTimeMillis() + timeoutMs;
+        for (long[] c : chunks) {
+            for (MoonriseRegionFileIO.RegionFileType type : ALL_IO_TYPES) {
+                while (MoonriseRegionFileIO.getPriority(level, (int) c[0], (int) c[1], type) != Priority.COMPLETING) {
+                    if (System.currentTimeMillis() > deadline) return;
+                    LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(5));
+                }
+            }
+        }
     }
 
     public ChunkProcessor(ChunkCleanerPlugin plugin, Config config, ChunkMapTracker tracker) {
@@ -528,6 +604,18 @@ public class ChunkProcessor {
         }
     }
 
+
+    /**
+     * Runtime cleanup, safe with players online. Per region file:
+     * <ol>
+     *     <li>read the file (no writes) to find candidates;</li>
+     *     <li>re-read every candidate through the server's I/O system and drop those that changed since;</li>
+     *     <li>on the chunk's owning region thread, check it is not loaded / loading / queued for I/O and only
+     *         then schedule deletion of its terrain, entity and POI data through the server's I/O queue;</li>
+     *     <li>for B_Linear, let Lophine compact the file so the space is actually freed.</li>
+     * </ol>
+     * One unreadable file is logged and skipped; it never stops the run.
+     */
     private void runRuntimeCleanup(CommandSender sender) {
         this.isDryRunCurrent = false;
         this.currentPhase = "CLEAN";
@@ -535,6 +623,10 @@ public class ChunkProcessor {
         this.currentCycleCandidates.set(0);
         this.currentCycleDeleted.set(0);
         this.currentCycleSkipped.set(0);
+        this.skipInUse.set(0);
+        this.skipChanged.set(0);
+        this.skipIoBusy.set(0);
+        this.skipError.set(0);
         this.startTimeMs = System.currentTimeMillis();
 
         if (webServerManager != null && webServerManager.isRunning()) {
@@ -543,119 +635,47 @@ public class ChunkProcessor {
 
         Bukkit.getAsyncScheduler().runNow(plugin, _ -> {
             long lastProgressReport = System.currentTimeMillis();
-            AtomicLong chunkErrorsCount = new AtomicLong(0);
+            AtomicLong fileErrors = new AtomicLong(0);
+            long minInhabited = config.getMinInhabitedTime();
 
             try {
-                for (World world : Bukkit.getWorlds()) {
+                List<RegionTask> tasks = collectRuntimeRegionTasks();
+                for (RegionTask task : tasks) {
                     if (!isRunning.get()) break;
-
-                    ServerLevel serverLevel = ((CraftWorld) world).getHandle();
-                    RegionFileStorage regionStorage = getRegionStorage(serverLevel);
-
-                    List<File> regionDirs = getRegionDirectoriesForWorld(world.getWorldFolder(), regionStorage);
-                    for (File regionDir : regionDirs) {
-                        if (!isRunning.get()) break;
-                        if (!regionDir.exists() || !regionDir.isDirectory()) continue;
-
-                        ChunkFormatHandler.cleanStaleTempFiles(regionDir);
-
-                        try (DirectoryStream<Path> stream = Files.newDirectoryStream(regionDir.toPath(),
-                                path -> {
-                                    String name = path.getFileName().toString();
-                                    return (name.endsWith(".b_linear") || name.endsWith(".mca")) && !name.endsWith(".tmp");
-                                })) {
-
-                            for (Path path : stream) {
-                                if (!isRunning.get()) break;
-
-                                File file = path.toFile();
-                                Matcher matcher = REGION_PATTERN.matcher(file.getName());
-                                if (!matcher.matches()) continue;
-
-                                int regX = Integer.parseInt(matcher.group(1));
-                                int regZ = Integer.parseInt(matcher.group(2));
-
-                                // Flush buffered .swp data to master .b_linear before inspecting InhabitedTime
-                                if (file.getName().endsWith(".b_linear")) {
-                                    syncLoadedBufferedLinearIfNeeded(regionStorage, regX, regZ);
-                                }
-
-                                byte[] chunkStates = new byte[1024];
-                                List<Vector> badChunks = ChunkFormatHandler.processAnyRegionFile(file, config, true, chunkStates);
-
-                                for (Vector chunk : badChunks) {
-                                    if (!isRunning.get()) break;
-                                    int worldChunkX = (regX << 5) + chunk.getBlockX();
-                                    int worldChunkZ = (regZ << 5) + chunk.getBlockZ();
-                                    int localIndex = (chunk.getBlockZ() << 5) | chunk.getBlockX();
-
-                                    if (isChunkSafeToDelete(world, serverLevel, worldChunkX, worldChunkZ)) {
-                                        ChunkPos pos = new ChunkPos(worldChunkX, worldChunkZ);
-                                        if (regionStorage != null) {
-                                            try {
-                                                regionStorage.write(pos, null);
-                                                currentCycleDeleted.incrementAndGet();
-                                                chunkStates[localIndex] = ChunkState.DELETED;
-                                            } catch (Exception e) {
-                                                long errCount = chunkErrorsCount.incrementAndGet();
-                                                if (errCount <= 5) {
-                                                    plugin.getLogger().warning(LanguageUtil.msg(config,
-                                                            "Ошибка очистки чанка " + pos + ": " + e.getMessage(),
-                                                            "Error cleaning chunk " + pos + ": " + e.getMessage()));
-                                                }
-                                            }
-                                        }
-                                    } else {
-                                        currentCycleSkipped.incrementAndGet();
-                                        chunkStates[localIndex] = ChunkState.KEPT;
-                                    }
-                                }
-
-                                recordAndQueueWeb(world.getName(), regX, regZ, chunkStates);
-                                currentCycleFiles.incrementAndGet();
-
-                                long currentDelay = config.getRegionDelayMs();
-                                if (currentDelay > 0) {
-                                    LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(currentDelay));
-                                }
-
-                                long now = System.currentTimeMillis();
-                                long intervalMs = config.getProgressFeedbackSeconds() * 1000L;
-                                if (now - lastProgressReport >= intervalMs) {
-                                    lastProgressReport = now;
-                                    long elapsedSec = Math.max(1, (now - startTimeMs) / 1000);
-                                    double speed = (double) currentCycleFiles.get() / elapsedSec;
-
-                                    if (webServerManager != null && webServerManager.isRunning()) {
-                                        webServerManager.broadcastProgress(
-                                                currentCycleFiles.get(),
-                                                currentCycleDeleted.get(),
-                                                currentCycleSkipped.get(),
-                                                speed,
-                                                0
-                                        );
-                                    }
-
-                                    if (config.isProgressFeedbackEnabled()) {
-                                        String msg = LanguageUtil.msg(config,
-                                                "§eПрогресс: %d файлов | Удалено: %d | Пропущено: %d | Скорость: %.1f рег/сек",
-                                                "§eProgress: %d files | Deleted: %d | Skipped: %d | Speed: %.1f reg/sec",
-                                                currentCycleFiles.get(), currentCycleDeleted.get(), currentCycleSkipped.get(), speed);
-                                        sendFeedback(sender, msg);
-                                    }
-                                }
-                            }
-                        } catch (IOException e) {
+                    try {
+                        cleanRegionFile(task, minInhabited);
+                    } catch (Throwable e) {
+                        long n = fileErrors.incrementAndGet();
+                        if (n <= 20) {
                             plugin.getLogger().warning(LanguageUtil.msg(config,
-                                    "Ошибка чтения папки регионов " + regionDir.getPath() + ": " + e.getMessage(),
-                                    "Error reading region folder " + regionDir.getPath() + ": " + e.getMessage()));
+                                    "Файл пропущен " + task.file().getPath() + ": " + e,
+                                    "Skipped file " + task.file().getPath() + ": " + e));
                         }
                     }
+                    currentCycleFiles.incrementAndGet();
 
-                    if (regionStorage != null) {
-                        try {
-                            regionStorage.flush();
-                        } catch (Exception ignored) {}
+                    long currentDelay = config.getRegionDelayMs();
+                    if (currentDelay > 0) {
+                        LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(currentDelay));
+                    }
+
+                    long now = System.currentTimeMillis();
+                    long intervalMs = config.getProgressFeedbackSeconds() * 1000L;
+                    if (now - lastProgressReport >= intervalMs) {
+                        lastProgressReport = now;
+                        long elapsedSec = Math.max(1, (now - startTimeMs) / 1000);
+                        double speed = (double) currentCycleFiles.get() / elapsedSec;
+                        if (webServerManager != null && webServerManager.isRunning()) {
+                            webServerManager.broadcastProgress(currentCycleFiles.get(), currentCycleDeleted.get(),
+                                    currentCycleSkipped.get(), speed, 0);
+                        }
+                        if (config.isProgressFeedbackEnabled()) {
+                            sendFeedback(sender, LanguageUtil.msg(config,
+                                    "§eПрогресс: %d/%d файлов | Удалено: %d | Пропущено: %d | Скорость: %.1f рег/сек",
+                                    "§eProgress: %d/%d files | Deleted: %d | Skipped: %d | Speed: %.1f reg/sec",
+                                    currentCycleFiles.get(), tasks.size(), currentCycleDeleted.get(),
+                                    currentCycleSkipped.get(), speed));
+                        }
                     }
                 }
 
@@ -664,23 +684,25 @@ public class ChunkProcessor {
                 }
 
                 long totalTimeSec = Math.max(1, (System.currentTimeMillis() - startTimeMs) / 1000);
-                String finishMsg = LanguageUtil.msg(config,
-                        "§aОчистка успешно завершена за %d сек! Удалено чанков: %d (обработано файлов: %d).",
-                        "§aCleanup successfully completed in %d s! Deleted chunks: %d (processed files: %d).",
-                        totalTimeSec, currentCycleDeleted.get(), currentCycleFiles.get());
-                sendFeedback(sender, finishMsg);
-
+                sendFeedback(sender, LanguageUtil.msg(config,
+                        "§aОчистка завершена за %d сек! Удалено чанков: %d (обработано файлов: %d).",
+                        "§aCleanup completed in %d s! Deleted chunks: %d (processed files: %d).",
+                        totalTimeSec, currentCycleDeleted.get(), currentCycleFiles.get()));
                 if (currentCycleSkipped.get() > 0) {
                     sendFeedback(sender, LanguageUtil.msg(config,
-                            "§eПропущено активных/загруженных чанков: " + currentCycleSkipped.get() + ".",
-                            "§eSkipped active/loaded chunks: " + currentCycleSkipped.get() + "."));
+                            "§eПропущено чанков (загружены, используются или изменились): " + currentCycleSkipped.get() + ".",
+                            "§eSkipped chunks (loaded, in use or changed since the scan): " + currentCycleSkipped.get() + "."));
+                    sendFeedback(sender, LanguageUtil.msg(config,
+                            "§7  загружены/используются: %d, изменились после сканирования: %d, заняты I/O: %d, ошибки чтения: %d",
+                            "§7  loaded/in use: %d, changed since scan: %d, I/O busy: %d, read errors: %d",
+                            skipInUse.get(), skipChanged.get(), skipIoBusy.get(), skipError.get()));
                 }
-                if (chunkErrorsCount.get() > 5) {
-                    plugin.getLogger().warning(LanguageUtil.msg(config,
-                            "Всего ошибок при очистке чанков: " + chunkErrorsCount.get(),
-                            "Total errors while cleaning chunks: " + chunkErrorsCount.get()));
+                if (fileErrors.get() > 0) {
+                    sendFeedback(sender, LanguageUtil.msg(config,
+                            "§cНе удалось обработать файлов: " + fileErrors.get() + " (подробности в консоли).",
+                            "§cFiles that could not be processed: " + fileErrors.get() + " (details in the console)."));
                 }
-            } catch (Exception e) {
+            } catch (Throwable e) {
                 plugin.getLogger().log(Level.SEVERE, LanguageUtil.msg(config,
                         "Критическая ошибка при обработке: " + e.getMessage(),
                         "Critical error during processing: " + e.getMessage()), e);
@@ -695,112 +717,234 @@ public class ChunkProcessor {
         });
     }
 
+    private void cleanRegionFile(RegionTask task, long minInhabited) throws Exception {
+        File file = task.file();
+        boolean bLinear = file.getName().endsWith(".b_linear");
+        if (bLinear) {
+            syncLoadedBufferedLinearIfNeeded(task.storage(), task.regX(), task.regZ());
+        }
+
+        byte[] chunkStates = new byte[1024];
+        ChunkFormatHandler.ScanResult scan = ChunkFormatHandler.scanRegionFile(file, minInhabited, chunkStates);
+        List<Vector> candidates = scan.candidates();
+        currentCycleCandidates.addAndGet(candidates.size());
+        if (candidates.isEmpty() || task.serverLevel() == null) {
+            recordAndQueueWeb(task.world().getName(), task.regX(), task.regZ(), chunkStates);
+            return;
+        }
+
+        ServerLevel level = task.serverLevel();
+        World world = task.world();
+
+        // 1. re-check every candidate against the server's current data
+        List<long[]> confirmed = new ArrayList<>();
+        for (int start = 0; start < candidates.size() && isRunning.get(); start += REVALIDATE_WINDOW) {
+            List<Vector> window = candidates.subList(start, Math.min(candidates.size(), start + REVALIDATE_WINDOW));
+            List<CompletableFuture<Long>> futures = new ArrayList<>(window.size());
+            for (Vector v : window) {
+                futures.add(readCurrentInhabitedTime(level,
+                        (task.regX() << 5) + v.getBlockX(), (task.regZ() << 5) + v.getBlockZ()));
+            }
+            for (int i = 0; i < window.size(); i++) {
+                Vector v = window.get(i);
+                int localIndex = (v.getBlockZ() << 5) | v.getBlockX();
+                Long current;
+                try {
+                    current = futures.get(i).get(60, TimeUnit.SECONDS);
+                } catch (Exception e) {
+                    chunkStates[localIndex] = ChunkState.KEPT;
+                    currentCycleSkipped.incrementAndGet();
+                    skipError.incrementAndGet();
+                    continue;
+                }
+                if (current == null) {
+                    chunkStates[localIndex] = ChunkState.EMPTY; // already gone
+                } else if (current <= minInhabited) {
+                    confirmed.add(new long[]{(task.regX() << 5) + v.getBlockX(), (task.regZ() << 5) + v.getBlockZ(), localIndex});
+                } else {
+                    chunkStates[localIndex] = ChunkState.KEPT; // visited since the scan
+                    currentCycleSkipped.incrementAndGet();
+                    skipChanged.incrementAndGet();
+                }
+            }
+        }
+        if (!isRunning.get() || confirmed.isEmpty()) {
+            recordAndQueueWeb(world.getName(), task.regX(), task.regZ(), chunkStates);
+            return;
+        }
+
+        // our own re-reads may still sit in the I/O queue for a moment: let them finish first
+        waitForIo(level, confirmed, 10_000L);
+
+        // 2. delete on each chunk's owning region thread
+        List<long[]> deleted = Collections.synchronizedList(new ArrayList<>());
+        CountDownLatch latch = new CountDownLatch(confirmed.size());
+        for (long[] c : confirmed) {
+            int x = (int) c[0];
+            int z = (int) c[1];
+            int localIndex = (int) c[2];
+            Bukkit.getRegionScheduler().execute(plugin, world, x, z, () -> {
+                try {
+                    Safety safety = isRunning.get() ? checkChunkSafeToDelete(world, level, x, z) : Safety.IN_USE;
+                    if (safety == Safety.SAFE) {
+                        scheduleDeleteAllData(level, x, z);
+                        chunkStates[localIndex] = ChunkState.DELETED;
+                        deleted.add(c);
+                    } else {
+                        chunkStates[localIndex] = ChunkState.KEPT;
+                        currentCycleSkipped.incrementAndGet();
+                        (safety == Safety.IO_BUSY ? skipIoBusy : safety == Safety.ERROR ? skipError : skipInUse).incrementAndGet();
+                    }
+                } catch (Throwable t) {
+                    chunkStates[localIndex] = ChunkState.KEPT;
+                    currentCycleSkipped.incrementAndGet();
+                    skipError.incrementAndGet();
+                } finally {
+                    latch.countDown();
+                }
+            });
+        }
+        if (!latch.await(5, TimeUnit.MINUTES)) {
+            plugin.getLogger().warning("Timed out waiting for region threads while cleaning " + file.getName());
+        }
+        currentCycleDeleted.addAndGet(deleted.size());
+        recordAndQueueWeb(world.getName(), task.regX(), task.regZ(), chunkStates);
+
+        // 3. B_Linear: make Lophine compact the master file so the freed space is returned to the disk
+        if (bLinear && !deleted.isEmpty() && isRunning.get()) {
+            compactBufferedLinear(task, deleted);
+        }
+    }
+
+    /**
+     * Lophine appends changed buckets to the end of a .b_linear file (WAL) and only compacts it on a later sync
+     * once enough garbage has piled up. After our deletions are written and synced, we re-delete one chunk that
+     * is already gone (a no-op for its data) so the next sync sees the garbage and rewrites the file compactly.
+     */
+    private void compactBufferedLinear(RegionTask task, List<long[]> deleted) throws Exception {
+        ServerLevel level = task.serverLevel();
+        waitForIo(level, deleted, 30_000L);
+        syncLoadedBufferedLinearIfNeeded(task.storage(), task.regX(), task.regZ());
+
+        long[] probe = deleted.get(0);
+        int x = (int) probe[0];
+        int z = (int) probe[1];
+        if (readCurrentInhabitedTime(level, x, z).get(60, TimeUnit.SECONDS) != null) {
+            return; // regenerated in the meantime: leave it alone
+        }
+        CompletableFuture<Boolean> touched = new CompletableFuture<>();
+        Bukkit.getRegionScheduler().execute(plugin, task.world(), x, z, () -> {
+            try {
+                if (isChunkSafeToDelete(task.world(), level, x, z)) {
+                    MoonriseRegionFileIO.scheduleSave(level, x, z, null,
+                            MoonriseRegionFileIO.RegionFileType.CHUNK_DATA, Priority.NORMAL);
+                    touched.complete(true);
+                } else {
+                    touched.complete(false);
+                }
+            } catch (Throwable t) {
+                touched.complete(false);
+            }
+        });
+        if (touched.get(5, TimeUnit.MINUTES)) {
+            waitForIo(level, List.of(probe), 30_000L);
+            syncLoadedBufferedLinearIfNeeded(task.storage(), task.regX(), task.regZ());
+        }
+    }
+
+    // --------------------------------------------------------------------------------------------
+    // STARTUP mode: offline rewrite before worlds load
+    // --------------------------------------------------------------------------------------------
+
     public void runTaskSyncForOnLoad() {
         long start = System.currentTimeMillis();
         long totalDeleted = 0;
         int regionsProcessed = 0;
+        int fileErrors = 0;
+        long minInhabited = config.getMinInhabitedTime();
 
         plugin.getLogger().info(LanguageUtil.msg(config,
                 "Запуск синхронной очистки файлов регионов...",
                 "Starting synchronous region file cleanup..."));
 
-        List<File> allRegionDirs = discoverAllRegionDirectories();
+        List<File> regionDirs = discoverStartupRegionDirectories();
+        for (File regionDir : regionDirs) {
+            plugin.getLogger().info(LanguageUtil.msg(config,
+                    "Папка регионов: " + regionDir.getPath(),
+                    "Region folder: " + regionDir.getPath()));
+        }
 
-        plugin.getLogger().info(LanguageUtil.msg(config,
-                "Обнаружено директорий с регионами: %d",
-                "Found region directories: %d", allRegionDirs.size()));
-
-        for (File regionDir : allRegionDirs) {
-            if (!regionDir.exists() || !regionDir.isDirectory()) continue;
-
+        for (File regionDir : regionDirs) {
+            File dimensionDir = regionDir.getParentFile();
+            File entitiesDir = new File(dimensionDir, "entities");
+            File poiDir = new File(dimensionDir, "poi");
             ChunkFormatHandler.cleanStaleTempFiles(regionDir);
+            ChunkFormatHandler.cleanStaleTempFiles(entitiesDir);
+            ChunkFormatHandler.cleanStaleTempFiles(poiDir);
 
-            try (DirectoryStream<Path> stream = Files.newDirectoryStream(regionDir.toPath(),
-                    path -> {
-                        String name = path.getFileName().toString();
-                        return (name.endsWith(".b_linear") || name.endsWith(".mca")) && !name.endsWith(".tmp");
-                    })) {
+            File[] files = regionDir.listFiles((_, name) -> REGION_PATTERN.matcher(name).matches());
+            if (files == null) continue;
+            Arrays.sort(files);
 
-                for (Path p : stream) {
-                    File file = p.toFile();
-                    try {
-                        List<Vector> deleted = ChunkFormatHandler.processAnyRegionFile(file, config, false);
-                        totalDeleted += deleted.size();
-                        regionsProcessed++;
-                    } catch (Exception e) {
+            for (File file : files) {
+                try {
+                    ChunkFormatHandler.ScanResult scan = ChunkFormatHandler.scanRegionFile(file, minInhabited, null);
+                    regionsProcessed++;
+                    if (scan.indices().isEmpty()) continue;
+                    if (!scan.intact()) {
+                        fileErrors++;
                         plugin.getLogger().warning(LanguageUtil.msg(config,
-                                "Ошибка обработки файла " + file.getName() + ": " + e.getMessage(),
-                                "Error processing file " + file.getName() + ": " + e.getMessage()));
+                                "Файл частично не читается, оставлен без изменений: " + file.getPath(),
+                                "File is partly unreadable, left untouched: " + file.getPath()));
+                        continue;
                     }
+                    // entities and POI first: if one of them fails, the terrain stays and nothing is orphaned
+                    ChunkFormatHandler.deleteChunks(new File(entitiesDir, file.getName()), scan.indices());
+                    ChunkFormatHandler.deleteChunks(new File(poiDir, file.getName()), scan.indices());
+                    totalDeleted += ChunkFormatHandler.deleteChunks(file, scan.indices());
+                } catch (Exception e) {
+                    fileErrors++;
+                    plugin.getLogger().warning(LanguageUtil.msg(config,
+                            "Ошибка обработки файла " + file.getPath() + ": " + e.getMessage(),
+                            "Error processing file " + file.getPath() + ": " + e.getMessage()));
                 }
-            } catch (IOException e) {
-                plugin.getLogger().warning(LanguageUtil.msg(config,
-                        "Ошибка обхода директории " + regionDir.getPath() + ": " + e.getMessage(),
-                        "Error traversing directory " + regionDir.getPath() + ": " + e.getMessage()));
             }
         }
 
         long elapsedMs = System.currentTimeMillis() - start;
         plugin.getLogger().info(LanguageUtil.msg(config,
-                "Очистка при запуске завершена за %d мс: обработано файлов %d, удалено чанков %d.",
-                "Startup cleanup completed in %d ms: processed %d files, deleted %d chunks.",
-                elapsedMs, regionsProcessed, totalDeleted));
+                "Очистка при запуске завершена за %d мс: обработано файлов %d, удалено чанков %d, ошибок %d.",
+                "Startup cleanup completed in %d ms: processed %d files, deleted %d chunks, errors %d.",
+                elapsedMs, regionsProcessed, totalDeleted, fileErrors));
     }
 
-    public List<File> discoverAllRegionDirectories() {
-        Set<File> regionDirs = new LinkedHashSet<>();
-
-        try {
-            for (World world : Bukkit.getWorlds()) {
-                if (world != null) {
-                    collectRegionDirectoriesRecursively(world.getWorldFolder(), regionDirs, 0, 5);
-                }
-            }
-        } catch (Throwable ignored) {}
-
-        List<File> candidateRoots = new ArrayList<>();
-
-        try {
-            File worldContainer = plugin.getServer().getWorldContainer();
-            candidateRoots.add(worldContainer);
-        } catch (Throwable ignored) {}
-
-        candidateRoots.add(new File("."));
-
-        File defaultWorld = new File("world");
-        if (defaultWorld.exists() && defaultWorld.isDirectory()) {
-            candidateRoots.add(defaultWorld);
+    /**
+     * Region folders of the server's own world only: {@code <world container>/<level-name>} (which holds every
+     * dimension on 26.x) plus folders listed in {@code startup_extra_world_folders}. Copies, backups and other
+     * folders under the server directory are never touched.
+     */
+    public List<File> discoverStartupRegionDirectories() {
+        Set<File> result = new LinkedHashSet<>();
+        File container = plugin.getServer().getWorldContainer();
+        List<File> roots = new ArrayList<>();
+        roots.add(new File(container, getLevelName()));
+        for (String extra : config.getStartupExtraWorldFolders()) {
+            File f = new File(extra);
+            roots.add(f.isAbsolute() ? f : new File(container, extra));
         }
-
-        try {
-            File dataFolder = plugin.getDataFolder();
-            if (dataFolder.getParentFile() != null && dataFolder.getParentFile().getParentFile() != null) {
-                candidateRoots.add(dataFolder.getParentFile().getParentFile());
-            }
-        } catch (Throwable ignored) {}
-
-        Set<String> scannedRoots = new HashSet<>();
-        for (File root : candidateRoots) {
-            if (root == null || !root.exists() || !root.isDirectory()) continue;
-            try {
-                String canonical = root.getCanonicalPath();
-                if (!scannedRoots.add(canonical)) continue;
-            } catch (IOException e) {
+        for (File root : roots) {
+            if (!root.isDirectory()) {
+                plugin.getLogger().warning("World folder not found: " + root.getPath());
                 continue;
             }
-
-            collectRegionDirectoriesRecursively(root, regionDirs, 0, 5);
+            collectRegionDirectories(root, result, 0);
         }
-
-        return new ArrayList<>(regionDirs);
+        return new ArrayList<>(result);
     }
 
-    private void collectRegionDirectoriesRecursively(File dir, Set<File> result, int currentDepth, int maxDepth) {
-        if (dir == null || !dir.exists() || !dir.isDirectory() || currentDepth > maxDepth) return;
-
-        String name = dir.getName();
-
-        if (name.equalsIgnoreCase("region")) {
+    private static void collectRegionDirectories(File dir, Set<File> result, int depth) {
+        if (depth > 6 || !dir.isDirectory() || Files.isSymbolicLink(dir.toPath())) return;
+        if (dir.getName().equals("region")) {
             if (hasRegionFiles(dir)) {
                 try {
                     result.add(dir.getCanonicalFile());
@@ -810,37 +954,27 @@ public class ChunkProcessor {
             }
             return;
         }
-
-        String lowerName = name.toLowerCase(Locale.ROOT);
-        if (lowerName.equals("plugins") || lowerName.equals("logs") || lowerName.equals("crash-reports")
-                || lowerName.equals("libraries") || lowerName.equals("bundler") || lowerName.equals("cache")
-                || lowerName.equals(".gradle") || lowerName.equals(".idea") || lowerName.equals("versions")
-                || lowerName.equals("config") || lowerName.equals(".git") || lowerName.equals("temp")
-                || lowerName.equals("work") || lowerName.equals("backup") || lowerName.equals("backups")
-                || lowerName.equals("old") || lowerName.equals("archive") || lowerName.equals("luminol_config")
-                || lowerName.equals("lophine_config")) {
-            return;
+        File[] children = dir.listFiles(File::isDirectory);
+        if (children == null) return;
+        Arrays.sort(children);
+        for (File child : children) {
+            collectRegionDirectories(child, result, depth + 1);
         }
+    }
 
-        File immediateRegion = new File(dir, "region");
-        if (immediateRegion.exists() && immediateRegion.isDirectory() && hasRegionFiles(immediateRegion)) {
-            try {
-                result.add(immediateRegion.getCanonicalFile());
-            } catch (IOException e) {
-                result.add(immediateRegion);
+    private String getLevelName() {
+        try {
+            if (((CraftServer) plugin.getServer()).getServer() instanceof DedicatedServer dedicated) {
+                return dedicated.getProperties().levelName;
             }
+        } catch (Throwable ignored) {
         }
-
-        if (currentDepth < maxDepth) {
-            File[] children = dir.listFiles(File::isDirectory);
-            if (children != null) {
-                for (File child : children) {
-                    if (!child.getName().equalsIgnoreCase("region")) {
-                        collectRegionDirectoriesRecursively(child, result, currentDepth + 1, maxDepth);
-                    }
-                }
-            }
+        Properties props = new Properties();
+        try (var in = Files.newInputStream(Path.of("server.properties"))) {
+            props.load(in);
+        } catch (IOException ignored) {
         }
+        return props.getProperty("level-name", "world");
     }
 
     public static List<File> getRegionDirectoriesForWorld(File worldFolder, RegionFileStorage storage) {

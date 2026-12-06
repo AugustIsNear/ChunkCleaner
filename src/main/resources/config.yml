@@ -19,6 +19,13 @@ min_inhabited_time: 20
 #           (synchronous cleanup before worlds are loaded)
 cleanup_mode: "RUNTIME"
 
+# STARTUP чистит только папку основного мира (level-name из server.properties, на 26.x в ней все измерения).
+# Другие миры (например, созданные плагинами в отдельных папках) нужно перечислить здесь явно.
+# Копии и бэкапы в папке сервера никогда не затрагиваются.
+# STARTUP only cleans the main world folder (level-name from server.properties; on 26.x it holds every dimension).
+# List other world folders here (relative to the world container, or absolute). Copies and backups are never touched.
+startup_extra_world_folders: []
+
 # Задержка между обработкой файлов регионов в миллисекундах.
 # Delay between processing region files in milliseconds.
 # Рекомендуется 5-15 мс для больших миров.

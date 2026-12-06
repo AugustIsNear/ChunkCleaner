@@ -31,6 +31,11 @@ public record Config(ChunkCleanerPlugin plugin) {
         plugin.saveConfig();
     }
 
+    /** Extra world folders (relative to the world container, or absolute) that STARTUP mode may clean. */
+    public java.util.List<String> getStartupExtraWorldFolders() {
+        return plugin.getConfig().getStringList("startup_extra_world_folders");
+    }
+
     public long getRegionDelayMs() {
         return plugin.getConfig().getLong("region_delay_ms", 10);
     }
