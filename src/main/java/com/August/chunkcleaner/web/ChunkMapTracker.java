@@ -11,6 +11,7 @@ public class ChunkMapTracker {
     private final AtomicLong globalKept = new AtomicLong(0);
     private final AtomicLong globalCandidates = new AtomicLong(0);
     private final AtomicLong globalDeleted = new AtomicLong(0);
+    private final AtomicLong globalExisting = new AtomicLong(0);
 
     public static long packRegion(int regX, int regZ) {
         return (((long) regX) << 32) | (regZ & 0xFFFFFFFFL);
@@ -22,8 +23,11 @@ public class ChunkMapTracker {
         long key = packRegion(regX, regZ);
 
         RegionChunkData data = regionMap.computeIfAbsent(key, _ -> new RegionChunkData(regX, regZ));
-        data.setAll(chunkStates);
-        recalculateTotals();
+        int[] delta = data.setAll(chunkStates);
+        if (delta[0] != 0) globalKept.addAndGet(delta[0]);
+        if (delta[1] != 0) globalCandidates.addAndGet(delta[1]);
+        if (delta[2] != 0) globalDeleted.addAndGet(delta[2]);
+        if (delta[3] != 0) globalExisting.addAndGet(delta[3]);
         return data;
     }
 
@@ -32,24 +36,7 @@ public class ChunkMapTracker {
         globalKept.set(0);
         globalCandidates.set(0);
         globalDeleted.set(0);
-    }
-
-    public void recalculateTotals() {
-        long kept = 0;
-        long cand = 0;
-        long del = 0;
-
-        for (Map<Long, RegionChunkData> worldMap : worlds.values()) {
-            for (RegionChunkData r : worldMap.values()) {
-                kept += r.getKeptCount();
-                cand += r.getCandidateCount();
-                del += r.getDeletedCount();
-            }
-        }
-
-        globalKept.set(kept);
-        globalCandidates.set(cand);
-        globalDeleted.set(del);
+        globalExisting.set(0);
     }
 
     public Set<String> getWorldNames() {
@@ -77,6 +64,10 @@ public class ChunkMapTracker {
 
     public long getGlobalDeleted() {
         return globalDeleted.get();
+    }
+
+    public long getGlobalExisting() {
+        return globalExisting.get();
     }
 
     public int getTotalRegionsCount() {

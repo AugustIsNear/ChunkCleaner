@@ -15,6 +15,7 @@
             --color-kept: #22c55e;
             --color-candidate: #3b82f6;
             --color-deleted: #ef4444;
+            --color-existing: #64748b;
         }
 
         * {
@@ -91,6 +92,12 @@
             border: 1px solid var(--border);
         }
 
+        .status-badge.mapping {
+            background: rgba(148, 163, 184, 0.16);
+            color: #cbd5e1;
+            border-color: rgba(148, 163, 184, 0.35);
+        }
+
         .status-badge.scanning {
             background: rgba(59, 130, 246, 0.15);
             color: #60a5fa;
@@ -110,6 +117,7 @@
             background: currentColor;
         }
 
+        .status-badge.mapping .pulse-dot,
         .status-badge.scanning .pulse-dot,
         .status-badge.cleaning .pulse-dot {
             animation: blink 1.2s infinite;
@@ -176,6 +184,15 @@
             border-color: var(--border-hover);
         }
 
+        .btn-map {
+            background: rgba(56, 189, 248, 0.12);
+            color: #38bdf8;
+            border-color: rgba(56, 189, 248, 0.3);
+        }
+        .btn-map:hover {
+            background: rgba(56, 189, 248, 0.22);
+        }
+
         .btn-scan {
             background: rgba(59, 130, 246, 0.12);
             color: #60a5fa;
@@ -226,7 +243,7 @@
             z-index: 100;
             display: flex;
             align-items: center;
-            gap: 16px;
+            gap: 14px;
             padding: 8px 14px;
             background: var(--bg-panel);
             backdrop-filter: blur(10px);
@@ -257,6 +274,7 @@
         .dot-del { background: var(--color-deleted); }
         .dot-can { background: var(--color-candidate); }
         .dot-kpt { background: var(--color-kept); }
+        .dot-exi { background: var(--color-existing); }
 
         .divider {
             width: 1px;
@@ -345,7 +363,6 @@
             line-height: 1.5;
             font-size: 13px;
         }
-
     </style>
 </head>
 <body>
@@ -371,7 +388,8 @@
         </div>
 
         <div class="header-actions">
-            <button class="btn-scan" id="btn-scan" title="Запуск сканирования без удаления">▶ Скан</button>
+            <button class="btn-map" id="btn-map" title="Мгновенная карта всех существующих чанков без разбора NBT">⚡ Быстрая карта</button>
+            <button class="btn-scan" id="btn-scan" title="Быстрая карта + проверка InhabitedTime без удаления">▶ Скан</button>
             <button class="btn-clean" id="btn-clean" title="Запуск очистки">⚡ Очистка</button>
             <button class="btn-stop" id="btn-stop" title="Остановить процесс">⏹ Стоп</button>
             <button class="btn-shutdown" id="btn-shutdown" title="Отключить веб-сервер">Выкл Веб</button>
@@ -400,6 +418,10 @@
             <span class="dot-marker dot-kpt"></span>
             <span>Сохранено: <b id="cnt-kpt">0</b></span>
         </div>
+        <div class="legend-tag" id="tag-exi" data-type="existing" title="Кликните для скрытия/показа">
+            <span class="dot-marker dot-exi"></span>
+            <span>Существуют: <b id="cnt-exi">0</b></span>
+        </div>
         <div class="divider"></div>
         <div class="speed-tag" id="speed-indicator">0.0 рег/с</div>
     </div>
@@ -425,31 +447,44 @@
     const STATE_KEPT = 1;
     const STATE_CANDIDATE = 2;
     const STATE_DELETED = 3;
+    const STATE_EXISTING = 4;
 
     const COLOR_PALETTE = {
         [STATE_EMPTY]:     [25, 33, 50, 100],
         [STATE_KEPT]:      [34, 197, 94, 255],
         [STATE_CANDIDATE]: [59, 130, 246, 255],
-        [STATE_DELETED]:   [239, 68, 68, 255]
+        [STATE_DELETED]:   [239, 68, 68, 255],
+        [STATE_EXISTING]:  [100, 116, 139, 215]
     };
+
+    const TILE_REGIONS = 16;
+    const TILE_CHUNKS = TILE_REGIONS * 32; // 512
 
     const canvas = document.getElementById('map-canvas');
     const ctx = canvas.getContext('2d');
 
+    // Shared 32x32 scratch canvas/ImageData used to paint regions into 512x512 SuperTiles
+    const scratchCanvas = document.createElement('canvas');
+    scratchCanvas.width = 32;
+    scratchCanvas.height = 32;
+    const scratchCtx = scratchCanvas.getContext('2d');
+    const scratchImageData = scratchCtx.createImageData(32, 32);
+
     let viewX = 0;
     let viewZ = 0;
-
     let zoom = 8.0;
     const MIN_ZOOM = 0.000005;
     const MAX_ZOOM = 64.0;
 
     const regions = new Map();
+    const superTiles = new Map();
     let currentWorld = "world";
 
     const visibility = {
         kept: true,
         candidate: true,
-        deleted: true
+        deleted: true,
+        existing: true
     };
 
     function resizeCanvas() {
@@ -459,25 +494,81 @@
     }
     window.addEventListener('resize', resizeCanvas);
 
-    function updateRegionTexture(reg) {
+    function getOrCreateSuperTile(rx, rz) {
+        const tx = Math.floor(rx / TILE_REGIONS);
+        const tz = Math.floor(rz / TILE_REGIONS);
+        const tKey = `${tx},${tz}`;
+        let tile = superTiles.get(tKey);
+        if (!tile) {
+            const ovCanvas = document.createElement('canvas');
+            ovCanvas.width = TILE_REGIONS;
+            ovCanvas.height = TILE_REGIONS;
+            const ovCtx = ovCanvas.getContext('2d');
+            tile = {
+                tx,
+                tz,
+                ovCanvas,
+                ovCtx,
+                detailCanvas: null,
+                detailCtx: null,
+                regions: []
+            };
+            superTiles.set(tKey, tile);
+        }
+        return tile;
+    }
+
+    function ensureTileDetailCanvas(tile) {
+        if (!tile.detailCanvas) {
+            const dc = document.createElement('canvas');
+            dc.width = TILE_CHUNKS;
+            dc.height = TILE_CHUNKS;
+            const dCtx = dc.getContext('2d');
+            dCtx.imageSmoothingEnabled = false;
+            tile.detailCanvas = dc;
+            tile.detailCtx = dCtx;
+        }
+    }
+
+    function computeDominantColor(reg) {
+        if (reg.d > 0 && visibility.deleted) return "#ef4444";
+        if (reg.c > 0 && visibility.candidate) return "#3b82f6";
+        if (reg.k > 0 && visibility.kept) return "#22c55e";
+        if (reg.e > 0 && visibility.existing) return "#64748b";
+        return "#1e293b";
+    }
+
+    function paintRegionToTile(reg) {
+        const tile = reg.tile;
+        const lrx = reg.rx - tile.tx * TILE_REGIONS;
+        const lrz = reg.rz - tile.tz * TILE_REGIONS;
+
+        reg.dominantColor = computeDominantColor(reg);
+        tile.ovCtx.fillStyle = reg.dominantColor;
+        tile.ovCtx.fillRect(lrx, lrz, 1, 1);
+
+        // Refresh tile-level dominant color across its populated regions
+        let hasDel = false, hasCan = false, hasKept = false, hasExist = false;
+        for (const r of tile.regions) {
+            if (r.d > 0 && visibility.deleted) { hasDel = true; break; }
+            if (r.c > 0 && visibility.candidate) hasCan = true;
+            if (r.k > 0 && visibility.kept) hasKept = true;
+            if (r.e > 0 && visibility.existing) hasExist = true;
+        }
+        tile.dominantColor = hasDel ? "#ef4444" : (hasCan ? "#3b82f6" : (hasKept ? "#22c55e" : (hasExist ? "#64748b" : "#1e293b")));
+
         if (!reg.raw) return;
 
-        if (!reg.canvas) {
-            reg.canvas = document.createElement('canvas');
-            reg.canvas.width = 32;
-            reg.canvas.height = 32;
-            reg.ctx = reg.canvas.getContext('2d');
-            reg.imageData = reg.ctx.createImageData(32, 32);
-        }
-
-        const data = reg.imageData.data;
+        ensureTileDetailCanvas(tile);
+        const data = scratchImageData.data;
         const raw = reg.raw;
 
         for (let i = 0; i < 1024; i++) {
             let state = raw[i];
             if (state === STATE_KEPT && !visibility.kept) state = STATE_EMPTY;
-            if (state === STATE_CANDIDATE && !visibility.candidate) state = STATE_EMPTY;
-            if (state === STATE_DELETED && !visibility.deleted) state = STATE_EMPTY;
+            else if (state === STATE_CANDIDATE && !visibility.candidate) state = STATE_EMPTY;
+            else if (state === STATE_DELETED && !visibility.deleted) state = STATE_EMPTY;
+            else if (state === STATE_EXISTING && !visibility.existing) state = STATE_EMPTY;
 
             const color = COLOR_PALETTE[state] || COLOR_PALETTE[STATE_EMPTY];
             const p = i * 4;
@@ -487,20 +578,20 @@
             data[p + 3] = color[3];
         }
 
-        reg.ctx.putImageData(reg.imageData, 0, 0);
-    }
-
-    function computeDominantColor(reg) {
-        if (reg.d > 0 && visibility.deleted) return "#ef4444";
-        if (reg.c > 0 && visibility.candidate) return "#3b82f6";
-        if (reg.k > 0 && visibility.kept) return "#22c55e";
-        return "#1e293b";
+        scratchCtx.putImageData(scratchImageData, 0, 0);
+        tile.detailCtx.clearRect(lrx * 32, lrz * 32, 32, 32);
+        tile.detailCtx.drawImage(scratchCanvas, lrx * 32, lrz * 32);
     }
 
     function rebuildAllTextures() {
-        for (const reg of regions.values()) {
-            if (reg.raw) updateRegionTexture(reg);
-            reg.dominantColor = computeDominantColor(reg);
+        for (const tile of superTiles.values()) {
+            tile.ovCtx.clearRect(0, 0, TILE_REGIONS, TILE_REGIONS);
+            if (tile.detailCtx) {
+                tile.detailCtx.clearRect(0, 0, TILE_CHUNKS, TILE_CHUNKS);
+            }
+            for (const reg of tile.regions) {
+                paintRegionToTile(reg);
+            }
         }
         requestRender();
     }
@@ -534,11 +625,6 @@
         const maxChunkX = viewX + centerX / zoom;
         const minChunkZ = viewZ - centerY / zoom;
         const maxChunkZ = viewZ + centerY / zoom;
-
-        const minRegX = Math.floor(minChunkX / 32);
-        const maxRegX = Math.ceil(maxChunkX / 32);
-        const minRegZ = Math.floor(minChunkZ / 32);
-        const maxRegZ = Math.ceil(maxChunkZ / 32);
 
         const idealChunksPerStep = 80 / zoom;
         let stepChunks = 1;
@@ -661,35 +747,70 @@
 
         ctx.imageSmoothingEnabled = false;
         const regionPixelSize = 32 * zoom;
+        const tilePixelSize = TILE_CHUNKS * zoom;
 
-        for (const reg of regions.values()) {
-            if (reg.rx < minRegX || reg.rx > maxRegX || reg.rz < minRegZ || reg.rz > maxRegZ) {
-                continue;
+        const minTileX = Math.floor(minChunkX / TILE_CHUNKS);
+        const maxTileX = Math.floor(maxChunkX / TILE_CHUNKS);
+        const minTileZ = Math.floor(minChunkZ / TILE_CHUNKS);
+        const maxTileZ = Math.floor(maxChunkZ / TILE_CHUNKS);
+        const visibleTileArea = (maxTileX - minTileX + 1) * (maxTileZ - minTileZ + 1);
+
+        const drawTile = (tile) => {
+            const screenX = centerX + (tile.tx * TILE_CHUNKS - viewX) * zoom;
+            const screenZ = centerY + (tile.tz * TILE_CHUNKS - viewZ) * zoom;
+
+            if (tilePixelSize < 2) {
+                // Extreme zoom-out: draw one visible pixel marker per non-empty tile
+                ctx.fillStyle = tile.dominantColor || "#1e293b";
+                ctx.fillRect(screenX, screenZ, Math.max(1.5, tilePixelSize), Math.max(1.5, tilePixelSize));
+                return;
             }
 
-            const screenX = centerX + ((reg.rx * 32) - viewX) * zoom;
-            const screenZ = centerY + ((reg.rz * 32) - viewZ) * zoom;
-
-            if (regionPixelSize >= 2) {
-                if (reg.canvas) {
-                    ctx.drawImage(reg.canvas, screenX, screenZ, regionPixelSize, regionPixelSize);
-                } else {
-                    ctx.fillStyle = reg.dominantColor || "#1e293b";
-                    ctx.fillRect(screenX, screenZ, regionPixelSize, regionPixelSize);
-                }
-
-                if (regionPixelSize >= 12) {
-                    ctx.strokeStyle = "rgba(255, 255, 255, 0.06)";
-                    ctx.strokeRect(screenX, screenZ, regionPixelSize, regionPixelSize);
-                }
-
-                if (regionPixelSize >= 48) {
-                    ctx.fillStyle = "rgba(255, 255, 255, 0.25)";
-                    ctx.fillText(`r.${reg.rx}.${reg.rz}`, screenX + 4, screenZ + 12);
-                }
+            if (regionPixelSize >= 2 && tile.detailCanvas) {
+                // Draw overview underneath first so un-fetched regions in a partially loaded tile still show
+                ctx.drawImage(tile.ovCanvas, screenX, screenZ, tilePixelSize, tilePixelSize);
+                ctx.drawImage(tile.detailCanvas, screenX, screenZ, tilePixelSize, tilePixelSize);
             } else {
-                ctx.fillStyle = reg.dominantColor || "#22c55e";
-                ctx.fillRect(screenX, screenZ, Math.max(1.5, regionPixelSize), Math.max(1.5, regionPixelSize));
+                ctx.drawImage(tile.ovCanvas, screenX, screenZ, tilePixelSize, tilePixelSize);
+            }
+        };
+
+        if (visibleTileArea <= superTiles.size && visibleTileArea <= 4096) {
+            for (let tx = minTileX; tx <= maxTileX; tx++) {
+                for (let tz = minTileZ; tz <= maxTileZ; tz++) {
+                    const tile = superTiles.get(`${tx},${tz}`);
+                    if (tile) drawTile(tile);
+                }
+            }
+        } else {
+            for (const tile of superTiles.values()) {
+                if (tile.tx < minTileX || tile.tx > maxTileX || tile.tz < minTileZ || tile.tz > maxTileZ) {
+                    continue;
+                }
+                drawTile(tile);
+            }
+        }
+
+        // Draw crisp region borders & labels only when zoomed in close enough
+        if (regionPixelSize >= 12) {
+            const minRegX = Math.floor(minChunkX / 32);
+            const maxRegX = Math.floor(maxChunkX / 32);
+            const minRegZ = Math.floor(minChunkZ / 32);
+            const maxRegZ = Math.floor(maxChunkZ / 32);
+
+            ctx.strokeStyle = "rgba(255, 255, 255, 0.06)";
+            ctx.fillStyle = "rgba(255, 255, 255, 0.25)";
+            for (let rx = minRegX; rx <= maxRegX; rx++) {
+                for (let rz = minRegZ; rz <= maxRegZ; rz++) {
+                    const reg = regions.get(`${rx},${rz}`);
+                    if (!reg) continue;
+                    const sx = centerX + (rx * 32 - viewX) * zoom;
+                    const sz = centerY + (rz * 32 - viewZ) * zoom;
+                    ctx.strokeRect(sx, sz, regionPixelSize, regionPixelSize);
+                    if (regionPixelSize >= 48) {
+                        ctx.fillText(`r.${rx}.${rz}`, sx + 4, sz + 12);
+                    }
+                }
             }
         }
     }
@@ -865,6 +986,7 @@
             case STATE_KEPT:      label = "Сохранен (Живой)"; color = "#22c55e"; break;
             case STATE_CANDIDATE: label = "Кандидат на удаление"; color = "#3b82f6"; break;
             case STATE_DELETED:   label = "Удален"; color = "#ef4444"; break;
+            case STATE_EXISTING:  label = "Существует (ожидает проверки)"; color = "#94a3b8"; break;
         }
 
         inspBadge.textContent = label;
@@ -875,7 +997,7 @@
 
         inspector.style.display = 'flex';
         isInspectorActive = true;
-        inspector.style.left = `${Math.min(window.innerWidth - 200, mouseX + 14)}px`;
+        inspector.style.left = `${Math.min(window.innerWidth - 220, mouseX + 14)}px`;
         inspector.style.top = `${Math.min(window.innerHeight - 120, mouseY + 14)}px`;
     }
 
@@ -897,44 +1019,48 @@
         return bytes;
     }
 
-    function processRegionPayload(item) {
-        const rx = Array.isArray(item) ? item[0] : item.rx;
-        const rz = Array.isArray(item) ? item[1] : item.rz;
-        const k = Array.isArray(item) ? item[2] : (item.k || 0);
-        const c = Array.isArray(item) ? item[3] : (item.c || 0);
-        const d = Array.isArray(item) ? item[4] : (item.d || 0);
+    function ingestRegionItem(item) {
+        const isArr = Array.isArray(item);
+        const rx = isArr ? item[0] : item.rx;
+        const rz = isArr ? item[1] : item.rz;
+        const k = isArr ? (item[2] || 0) : (item.k || 0);
+        const c = isArr ? (item[3] || 0) : (item.c || 0);
+        const d = isArr ? (item[4] || 0) : (item.d || 0);
+        const e = isArr ? (item[5] || 0) : (item.e || 0);
+        const b64 = isArr ? item[6] : item.b64;
 
         const key = `${rx},${rz}`;
         let reg = regions.get(key);
         if (!reg) {
-            reg = { rx, rz, k, c, d };
+            const tile = getOrCreateSuperTile(rx, rz);
+            reg = { rx, rz, k, c, d, e, tile };
             regions.set(key, reg);
+            tile.regions.push(reg);
         } else {
-            reg.k = k; reg.c = c; reg.d = d;
+            reg.k = k; reg.c = c; reg.d = d; reg.e = e;
         }
 
-        reg.dominantColor = computeDominantColor(reg);
-
-        if (item.b64) {
-            reg.raw = decodeBase64ToUint8(item.b64);
-            updateRegionTexture(reg);
+        if (b64) {
+            reg.raw = decodeBase64ToUint8(b64);
         }
 
-        requestRender();
+        paintRegionToTile(reg);
     }
 
     let initialFitDone = false;
     async function loadInitialWorldData() {
         try {
-            const res = await fetch(`/api/regions?world=${currentWorld}`);
+            const res = await fetch(`/api/regions?world=${encodeURIComponent(currentWorld)}`);
             const data = await res.json();
             if (data.regions) {
                 for (const r of data.regions) {
-                    processRegionPayload(r);
+                    ingestRegionItem(r);
                 }
                 if (!initialFitDone && data.regions.length > 0) {
                     initialFitDone = true;
                     fitToRegions();
+                } else {
+                    scheduleCheckDetailedRegions();
                 }
             }
             requestRender();
@@ -950,7 +1076,7 @@
         if (checkRegionsTimer) clearTimeout(checkRegionsTimer);
         checkRegionsTimer = setTimeout(() => {
             checkAndLoadDetailedRegions();
-        }, 120);
+        }, 80);
     }
 
     async function checkAndLoadDetailedRegions() {
@@ -959,23 +1085,48 @@
         const centerX = canvas.width / 2;
         const centerY = canvas.height / 2;
         const minRegX = Math.floor((viewX - centerX / zoom) / 32);
-        const maxRegX = Math.ceil((viewX + centerX / zoom) / 32);
+        const maxRegX = Math.floor((viewX + centerX / zoom) / 32);
         const minRegZ = Math.floor((viewZ - centerY / zoom) / 32);
-        const maxRegZ = Math.ceil((viewZ + centerY / zoom) / 32);
+        const maxRegZ = Math.floor((viewZ + centerY / zoom) / 32);
 
-        for (const reg of regions.values()) {
-            if (reg.rx >= minRegX && reg.rx <= maxRegX && reg.rz >= minRegZ && reg.rz <= maxRegZ) {
-                if (!reg.raw && !pendingRequests.has(`${reg.rx},${reg.rz}`)) {
-                    const key = `${reg.rx},${reg.rz}`;
+        const toFetch = [];
+        for (let rx = minRegX; rx <= maxRegX; rx++) {
+            for (let rz = minRegZ; rz <= maxRegZ; rz++) {
+                const key = `${rx},${rz}`;
+                const reg = regions.get(key);
+                if (reg && !reg.raw && !pendingRequests.has(key)) {
                     pendingRequests.add(key);
-                    fetch(`/api/region-data?world=${currentWorld}&rx=${reg.rx}&rz=${reg.rz}`)
-                        .then(r => r.json())
-                        .then(data => {
-                            pendingRequests.delete(key);
-                            processRegionPayload(data);
-                        })
-                        .catch(() => pendingRequests.delete(key));
+                    toFetch.push([rx, rz]);
+                    if (toFetch.length >= 256) break;
                 }
+            }
+            if (toFetch.length >= 256) break;
+        }
+
+        if (toFetch.length === 0) return;
+
+        try {
+            const res = await fetch('/api/regions-batch', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ world: currentWorld, regions: toFetch })
+            });
+            const data = await res.json();
+            if (data.items) {
+                for (const item of data.items) {
+                    ingestRegionItem(item);
+                }
+                requestRender();
+            }
+        } catch (e) {
+            console.error("Batch region load failed", e);
+        } finally {
+            for (const pair of toFetch) {
+                pendingRequests.delete(`${pair[0]},${pair[1]}`);
+            }
+            // If viewport has even more unfetched regions (>256), pull the next batch
+            if (toFetch.length >= 256) {
+                scheduleCheckDetailedRegions();
             }
         }
     }
@@ -994,12 +1145,29 @@
             if (data.kept !== undefined) document.getElementById('cnt-kpt').textContent = data.kept;
             if (data.candidates !== undefined) document.getElementById('cnt-can').textContent = data.candidates;
             if (data.deleted !== undefined) document.getElementById('cnt-del').textContent = data.deleted;
+            if (data.existing !== undefined) document.getElementById('cnt-exi').textContent = data.existing;
         });
 
-        evtSource.addEventListener('region', (e) => {
-            const item = JSON.parse(e.data);
-            if (item.world === currentWorld) {
-                processRegionPayload(item);
+        evtSource.addEventListener('regions_batch', (e) => {
+            const payload = JSON.parse(e.data);
+            if (!payload.items || payload.items.length === 0) return;
+
+            if (payload.world !== currentWorld) {
+                if (regions.size === 0 && payload.world) {
+                    currentWorld = payload.world;
+                } else {
+                    return;
+                }
+            }
+
+            for (const item of payload.items) {
+                ingestRegionItem(item);
+            }
+            if (!initialFitDone && regions.size > 0) {
+                initialFitDone = true;
+                fitToRegions();
+            } else {
+                requestRender();
             }
         });
 
@@ -1017,7 +1185,10 @@
         const text = document.getElementById('status-text');
 
         badge.className = "status-badge";
-        if (data.state === "SCANNING") {
+        if (data.state === "MAPPING") {
+            badge.classList.add("mapping");
+            text.textContent = "Быстрая карта...";
+        } else if (data.state === "SCANNING") {
             badge.classList.add("scanning");
             text.textContent = "Сканирование...";
         } else if (data.state === "CLEANING") {
@@ -1031,16 +1202,27 @@
         document.getElementById('cnt-kpt').textContent = data.totalKept || 0;
         document.getElementById('cnt-can').textContent = data.totalCandidates || 0;
         document.getElementById('cnt-del').textContent = data.totalDeleted || 0;
+        document.getElementById('cnt-exi').textContent = data.totalExisting || 0;
+
+        if ((data.totalRegions || 0) === 0 && regions.size > 0) {
+            regions.clear();
+            superTiles.clear();
+            pendingRequests.clear();
+            initialFitDone = false;
+            requestRender();
+        }
 
         if (data.worlds && data.worlds.length > 0) {
             const select = document.getElementById('world-select');
-            const currentSelected = select.value;
+            if (!data.worlds.includes(currentWorld)) {
+                currentWorld = data.worlds[0];
+            }
             select.innerHTML = '';
             data.worlds.forEach(w => {
                 const opt = document.createElement('option');
                 opt.value = w;
                 opt.textContent = w;
-                if (w === currentSelected) opt.selected = true;
+                if (w === currentWorld) opt.selected = true;
                 select.appendChild(opt);
             });
         }
@@ -1049,12 +1231,21 @@
     document.getElementById('world-select').addEventListener('change', (e) => {
         currentWorld = e.target.value;
         regions.clear();
+        superTiles.clear();
+        pendingRequests.clear();
         initialFitDone = false;
         loadInitialWorldData();
         requestRender();
     });
 
     async function sendAction(action) {
+        if (action === 'quick_map' || action === 'scan') {
+            regions.clear();
+            superTiles.clear();
+            pendingRequests.clear();
+            initialFitDone = false;
+            requestRender();
+        }
         try {
             await fetch('/api/action', {
                 method: 'POST',
@@ -1069,6 +1260,7 @@
         }
     }
 
+    document.getElementById('btn-map').onclick = () => sendAction('quick_map');
     document.getElementById('btn-scan').onclick = () => sendAction('scan');
     document.getElementById('btn-clean').onclick = () => {
         if (confirm("Запустить удаление чанков?")) {

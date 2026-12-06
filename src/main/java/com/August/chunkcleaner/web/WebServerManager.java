@@ -16,8 +16,13 @@ import java.util.*;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.logging.Level;
+import java.util.zip.GZIPOutputStream;
 
 public class WebServerManager {
+
+    private static final int SSE_BATCH_INTERVAL_MS = 100;
+    private static final int SSE_MAX_ITEMS_PER_FRAME = 256;
+    private static final int API_MAX_BATCH_REQUEST = 512;
 
     private final ChunkCleanerPlugin plugin;
     private final Config config;
@@ -26,7 +31,7 @@ public class WebServerManager {
 
     private HttpServer server;
     private ExecutorService executor;
-    private ScheduledExecutorService heartbeatExecutor;
+    private ScheduledExecutorService schedulerExecutor;
 
     private final AtomicBoolean isRunning = new AtomicBoolean(false);
     private String authToken;
@@ -35,10 +40,15 @@ public class WebServerManager {
     private volatile long lastActivityTime = System.currentTimeMillis();
     private final List<OutputStream> sseClients = new CopyOnWriteArrayList<>();
 
+    private final Map<String, ConcurrentHashMap<Long, RegionChunkData>> pendingRegionBatches = new ConcurrentHashMap<>();
+    private final Object sseFlushLock = new Object();
+    private volatile long lastHeartbeatMs = 0L;
+
     private static class IpAttempt {
         int count = 0;
         long blockedUntil = 0;
     }
+
     private final Map<String, IpAttempt> failedAttempts = new ConcurrentHashMap<>();
 
     public WebServerManager(ChunkCleanerPlugin plugin, Config config, ChunkMapTracker tracker) {
@@ -71,7 +81,7 @@ public class WebServerManager {
                     ? new InetSocketAddress(boundPort)
                     : new InetSocketAddress(InetAddress.getByName(host), boundPort);
 
-            this.server = HttpServer.create(address, 50);
+            this.server = HttpServer.create(address, 128);
             this.executor = Executors.newCachedThreadPool(r -> {
                 Thread t = new Thread(r, "ChunkCleaner-WebWorker");
                 t.setDaemon(true);
@@ -84,8 +94,9 @@ public class WebServerManager {
             this.server.start();
             this.isRunning.set(true);
             this.lastActivityTime = System.currentTimeMillis();
+            this.lastHeartbeatMs = System.currentTimeMillis();
 
-            startHeartbeatAndIdleCheck();
+            startSchedulerTasks();
 
             plugin.getLogger().info("Веб-интерфейс запущен на порту " + boundPort);
             return true;
@@ -101,6 +112,8 @@ public class WebServerManager {
             return;
         }
 
+        pendingRegionBatches.clear();
+
         for (OutputStream os : sseClients) {
             try {
                 os.close();
@@ -109,9 +122,9 @@ public class WebServerManager {
         sseClients.clear();
         failedAttempts.clear();
 
-        if (heartbeatExecutor != null) {
-            heartbeatExecutor.shutdownNow();
-            heartbeatExecutor = null;
+        if (schedulerExecutor != null) {
+            schedulerExecutor.shutdownNow();
+            schedulerExecutor = null;
         }
 
         if (server != null) {
@@ -146,12 +159,15 @@ public class WebServerManager {
         server.createContext("/api/status", this::handleStatus);
         server.createContext("/api/stream", this::handleStream);
         server.createContext("/api/regions", this::handleRegions);
+        server.createContext("/api/regions-batch", this::handleRegionsBatch);
         server.createContext("/api/region-data", this::handleRegionData);
         server.createContext("/api/action", this::handleAction);
     }
 
     private boolean checkAuthAndRateLimit(HttpExchange exchange) throws IOException {
-        String clientIp = exchange.getRemoteAddress().getAddress().getHostAddress();
+        InetSocketAddress remote = exchange.getRemoteAddress();
+        InetAddress addr = remote != null ? remote.getAddress() : null;
+        String clientIp = addr != null ? addr.getHostAddress() : "unknown";
         long now = System.currentTimeMillis();
 
         IpAttempt attempt = failedAttempts.get(clientIp);
@@ -168,10 +184,12 @@ public class WebServerManager {
         }
 
         IpAttempt att = failedAttempts.computeIfAbsent(clientIp, _ -> new IpAttempt());
-        att.count++;
-        if (att.count >= 5) {
-            att.blockedUntil = now + 15 * 60 * 1000L;
-            plugin.getLogger().warning("IP " + clientIp + " временно заблокирован на 15 минут за попытки подбора токена Web UI.");
+        synchronized (att) {
+            att.count++;
+            if (att.count >= 5) {
+                att.blockedUntil = now + 15 * 60 * 1000L;
+                plugin.getLogger().warning("IP " + clientIp + " временно заблокирован на 15 минут за попытки подбора токена Web UI.");
+            }
         }
 
         sendResponse(exchange, 401, "text/plain; charset=utf-8", "401 Unauthorized: Invalid or missing token.");
@@ -260,7 +278,7 @@ public class WebServerManager {
 
         OutputStream os = exchange.getResponseBody();
         sseClients.add(os);
-        sendSse(os, buildStatusJson());
+        sendSse(os, "status", buildStatusJson());
     }
 
     private void handleRegions(HttpExchange exchange) throws IOException {
@@ -269,15 +287,16 @@ public class WebServerManager {
             return;
         }
 
-        String world = getQueryParam(exchange.getRequestURI().getQuery(), "world");
+        String query = exchange.getRequestURI().getQuery();
+        String world = getQueryParam(query, "world");
         if (world == null || world.isBlank()) {
             Set<String> worlds = tracker.getWorldNames();
             world = worlds.isEmpty() ? "world" : worlds.iterator().next();
         }
 
         Map<Long, RegionChunkData> regions = tracker.getRegions(world);
-        StringBuilder sb = new StringBuilder(regions.size() * 32 + 32);
-        sb.append("{\"world\":\"").append(world).append("\",\"regions\":[");
+        StringBuilder sb = new StringBuilder(regions.size() * 28 + 48);
+        sb.append("{\"world\":\"").append(escapeJson(world)).append("\",\"regions\":[");
 
         boolean first = true;
         for (RegionChunkData r : regions.values()) {
@@ -288,7 +307,45 @@ public class WebServerManager {
                     .append(',').append(r.getKeptCount())
                     .append(',').append(r.getCandidateCount())
                     .append(',').append(r.getDeletedCount())
+                    .append(',').append(r.getExistingCount())
                     .append(']');
+        }
+        sb.append("]}");
+
+        sendResponse(exchange, 200, "application/json", sb.toString());
+    }
+
+    private void handleRegionsBatch(HttpExchange exchange) throws IOException {
+        updateActivity();
+        if (!checkAuthAndRateLimit(exchange)) {
+            return;
+        }
+
+        if (!"POST".equalsIgnoreCase(exchange.getRequestMethod())) {
+            sendResponse(exchange, 405, "application/json", "{\"error\":\"method not allowed\"}");
+            return;
+        }
+
+        String body = new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
+        String world = extractJsonStringField(body, "world");
+        if (world == null || world.isBlank()) {
+            Set<String> worlds = tracker.getWorldNames();
+            world = worlds.isEmpty() ? "world" : worlds.iterator().next();
+        }
+
+        List<long[]> requested = parseCoordinatePairs(body, API_MAX_BATCH_REQUEST);
+        StringBuilder sb = new StringBuilder(requested.size() * 1400 + 64);
+        sb.append("{\"world\":\"").append(escapeJson(world)).append("\",\"items\":[");
+
+        boolean first = true;
+        for (long[] pair : requested) {
+            int rx = (int) pair[0];
+            int rz = (int) pair[1];
+            RegionChunkData r = tracker.getRegion(world, rx, rz);
+            if (r == null) continue;
+            if (!first) sb.append(',');
+            first = false;
+            appendRegionJsonTuple(sb, r);
         }
         sb.append("]}");
 
@@ -320,7 +377,9 @@ public class WebServerManager {
                 return;
             }
 
-            String json = "{\"world\":\"" + world + "\",\"rx\":" + rx + ",\"rz\":" + rz +
+            String json = "{\"world\":\"" + escapeJson(world) + "\",\"rx\":" + rx + ",\"rz\":" + rz +
+                    ",\"k\":" + r.getKeptCount() + ",\"c\":" + r.getCandidateCount() +
+                    ",\"d\":" + r.getDeletedCount() + ",\"e\":" + r.getExistingCount() +
                     ",\"b64\":\"" + r.toBase64() + "\"}";
             sendResponse(exchange, 200, "application/json", json);
         } catch (NumberFormatException e) {
@@ -340,14 +399,19 @@ public class WebServerManager {
         }
 
         String body = new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8).trim();
-        String action = getJsonField(body);
+        String action = extractJsonStringField(body, "action");
+        if (action == null) action = "";
 
         if (processor == null) {
             sendResponse(exchange, 500, "application/json", "{\"error\":\"processor not ready\"}");
             return;
         }
 
-        switch (action.toLowerCase()) {
+        switch (action.toLowerCase(Locale.ROOT)) {
+            case "quick_map" -> {
+                processor.startQuickMap(plugin.getServer().getConsoleSender());
+                sendResponse(exchange, 200, "application/json", "{\"status\":\"ok\",\"action\":\"quick_map\"}");
+            }
             case "scan" -> {
                 processor.startDryRun(plugin.getServer().getConsoleSender());
                 sendResponse(exchange, 200, "application/json", "{\"status\":\"ok\",\"action\":\"scan\"}");
@@ -361,6 +425,7 @@ public class WebServerManager {
                 sendResponse(exchange, 200, "application/json", "{\"status\":\"ok\",\"action\":\"stop\"}");
             }
             case "clear_map" -> {
+                pendingRegionBatches.clear();
                 tracker.clear();
                 broadcastStatus();
                 sendResponse(exchange, 200, "application/json", "{\"status\":\"ok\",\"action\":\"clear_map\"}");
@@ -377,44 +442,103 @@ public class WebServerManager {
         this.lastActivityTime = System.currentTimeMillis();
     }
 
-    private void startHeartbeatAndIdleCheck() {
-        heartbeatExecutor = Executors.newSingleThreadScheduledExecutor(r -> {
-            Thread t = new Thread(r, "ChunkCleaner-WebHeartbeat");
+    private void startSchedulerTasks() {
+        schedulerExecutor = Executors.newSingleThreadScheduledExecutor(r -> {
+            Thread t = new Thread(r, "ChunkCleaner-WebScheduler");
             t.setDaemon(true);
             return t;
         });
 
-        heartbeatExecutor.scheduleAtFixedRate(() -> {
+        schedulerExecutor.scheduleAtFixedRate(() -> {
             if (!isRunning.get()) return;
 
-            byte[] ping = ": ping\n\n".getBytes(StandardCharsets.UTF_8);
-            for (OutputStream os : sseClients) {
-                try {
-                    os.write(ping);
-                    os.flush();
-                } catch (Exception e) {
-                    sseClients.remove(os);
-                }
-            }
+            flushPendingBatchesNow();
 
-            int timeoutMin = config.getWebIdleTimeoutMinutes();
-            if (timeoutMin > 0 && sseClients.isEmpty()) {
-                long idleMs = System.currentTimeMillis() - lastActivityTime;
-                if (idleMs > timeoutMin * 60L * 1000L) {
-                    plugin.getLogger().info("Веб-интерфейс автоматически отключен из-за неактивности (" + timeoutMin + " мин).");
-                    stop();
+            long now = System.currentTimeMillis();
+            if (now - lastHeartbeatMs >= 15000L) {
+                lastHeartbeatMs = now;
+
+                byte[] ping = ": ping\n\n".getBytes(StandardCharsets.UTF_8);
+                for (OutputStream os : sseClients) {
+                    try {
+                        os.write(ping);
+                        os.flush();
+                    } catch (Exception e) {
+                        sseClients.remove(os);
+                    }
+                }
+
+                int timeoutMin = config.getWebIdleTimeoutMinutes();
+                if (timeoutMin > 0 && sseClients.isEmpty()) {
+                    long idleMs = now - lastActivityTime;
+                    if (idleMs > timeoutMin * 60L * 1000L) {
+                        plugin.getLogger().info("Веб-интерфейс автоматически отключен из-за неактивности (" + timeoutMin + " мин).");
+                        stop();
+                    }
                 }
             }
-        }, 10, 15, TimeUnit.SECONDS);
+        }, SSE_BATCH_INTERVAL_MS, SSE_BATCH_INTERVAL_MS, TimeUnit.MILLISECONDS);
     }
 
-    public void broadcastRegionUpdate(String world, int regX, int regZ, RegionChunkData data) {
-        if (sseClients.isEmpty()) return;
-        String json = "{\"world\":\"" + world + "\",\"rx\":" + regX + ",\"rz\":" + regZ +
-                ",\"k\":" + data.getKeptCount() + ",\"c\":" + data.getCandidateCount() +
-                ",\"d\":" + data.getDeletedCount() +
-                ",\"b64\":\"" + data.toBase64() + "\"}";
-        broadcastSse("region", json);
+    public void queueRegionUpdate(String world, int regX, int regZ, RegionChunkData data) {
+        if (!isRunning.get() || sseClients.isEmpty() || data == null) return;
+        String worldKey = world != null ? world : "world";
+        pendingRegionBatches
+                .computeIfAbsent(worldKey, _ -> new ConcurrentHashMap<>())
+                .put(ChunkMapTracker.packRegion(regX, regZ), data);
+    }
+
+    public void flushPendingBatchesNow() {
+        if (!isRunning.get() || sseClients.isEmpty() || pendingRegionBatches.isEmpty()) {
+            if (sseClients.isEmpty()) {
+                pendingRegionBatches.clear();
+            }
+            return;
+        }
+
+        synchronized (sseFlushLock) {
+            for (Map.Entry<String, ConcurrentHashMap<Long, RegionChunkData>> entry : pendingRegionBatches.entrySet()) {
+                String world = entry.getKey();
+                ConcurrentHashMap<Long, RegionChunkData> worldPending = entry.getValue();
+                if (worldPending.isEmpty()) continue;
+
+                List<RegionChunkData> drained = new ArrayList<>(Math.min(worldPending.size(), SSE_MAX_ITEMS_PER_FRAME));
+                Iterator<Map.Entry<Long, RegionChunkData>> it = worldPending.entrySet().iterator();
+                while (it.hasNext()) {
+                    Map.Entry<Long, RegionChunkData> regEntry = it.next();
+                    it.remove();
+                    drained.add(regEntry.getValue());
+                    if (drained.size() >= SSE_MAX_ITEMS_PER_FRAME) {
+                        emitRegionBatch(world, drained);
+                        drained.clear();
+                    }
+                }
+                if (!drained.isEmpty()) {
+                    emitRegionBatch(world, drained);
+                }
+            }
+        }
+    }
+
+    private void emitRegionBatch(String world, List<RegionChunkData> batch) {
+        StringBuilder sb = new StringBuilder(batch.size() * 1400 + 64);
+        sb.append("{\"world\":\"").append(escapeJson(world)).append("\",\"items\":[");
+        for (int i = 0; i < batch.size(); i++) {
+            if (i > 0) sb.append(',');
+            appendRegionJsonTuple(sb, batch.get(i));
+        }
+        sb.append("]}");
+        broadcastSse("regions_batch", sb.toString());
+    }
+
+    private void appendRegionJsonTuple(StringBuilder sb, RegionChunkData data) {
+        sb.append('[').append(data.getRegX())
+                .append(',').append(data.getRegZ())
+                .append(',').append(data.getKeptCount())
+                .append(',').append(data.getCandidateCount())
+                .append(',').append(data.getDeletedCount())
+                .append(',').append(data.getExistingCount())
+                .append(",\"").append(data.toBase64()).append("\"]");
     }
 
     public void broadcastProgress(long processedFiles, long deleted, long skipped, double speed, long etaSec) {
@@ -422,7 +546,8 @@ public class WebServerManager {
         String json = "{\"files\":" + processedFiles + ",\"deleted\":" + deleted +
                 ",\"skipped\":" + skipped + ",\"speed\":" + String.format(Locale.US, "%.1f", speed) +
                 ",\"eta\":" + etaSec + ",\"kept\":" + tracker.getGlobalKept() +
-                ",\"candidates\":" + tracker.getGlobalCandidates() + "}";
+                ",\"candidates\":" + tracker.getGlobalCandidates() +
+                ",\"existing\":" + tracker.getGlobalExisting() + "}";
         broadcastSse("progress", json);
     }
 
@@ -435,19 +560,23 @@ public class WebServerManager {
         byte[] payload = ("event: " + event + "\ndata: " + data + "\n\n").getBytes(StandardCharsets.UTF_8);
         for (OutputStream os : sseClients) {
             try {
-                os.write(payload);
-                os.flush();
+                synchronized (os) {
+                    os.write(payload);
+                    os.flush();
+                }
             } catch (Exception e) {
                 sseClients.remove(os);
             }
         }
     }
 
-    private void sendSse(OutputStream os, String data) {
+    private void sendSse(OutputStream os, String event, String data) {
         try {
-            byte[] payload = ("event: " + "status" + "\ndata: " + data + "\n\n").getBytes(StandardCharsets.UTF_8);
-            os.write(payload);
-            os.flush();
+            byte[] payload = ("event: " + event + "\ndata: " + data + "\n\n").getBytes(StandardCharsets.UTF_8);
+            synchronized (os) {
+                os.write(payload);
+                os.flush();
+            }
         } catch (Exception e) {
             sseClients.remove(os);
         }
@@ -456,18 +585,21 @@ public class WebServerManager {
     private String buildStatusJson() {
         boolean running = processor != null && processor.isRunning();
         boolean dryRun = processor != null && processor.isDryRunCurrent();
-        String state = !running ? "IDLE" : (dryRun ? "SCANNING" : "CLEANING");
+        String phase = processor != null ? processor.getCurrentPhase() : "IDLE";
+        String state = !running ? "IDLE" : ("QUICK_MAP".equals(phase) ? "MAPPING" : (dryRun ? "SCANNING" : "CLEANING"));
 
         long cycleDeleted = processor != null ? (processor.isDryRunCurrent() ? 0 : processor.getCurrentCycleDeleted()) : 0;
 
         StringBuilder sb = new StringBuilder(256);
         sb.append('{')
                 .append("\"state\":\"").append(state).append("\",")
+                .append("\"phase\":\"").append(phase).append("\",")
                 .append("\"isRunning\":").append(running).append(',')
                 .append("\"isDryRun\":").append(dryRun).append(',')
                 .append("\"totalKept\":").append(tracker.getGlobalKept()).append(',')
                 .append("\"totalCandidates\":").append(tracker.getGlobalCandidates()).append(',')
                 .append("\"totalDeleted\":").append(cycleDeleted).append(',')
+                .append("\"totalExisting\":").append(tracker.getGlobalExisting()).append(',')
                 .append("\"totalRegions\":").append(tracker.getTotalRegionsCount()).append(',')
                 .append("\"worlds\":[");
 
@@ -475,17 +607,9 @@ public class WebServerManager {
         for (String w : tracker.getWorldNames()) {
             if (!first) sb.append(',');
             first = false;
-            sb.append('"').append(w).append('"');
+            sb.append('"').append(escapeJson(w)).append('"');
         }
-        sb.append("],");
-
-        sb.append("\"colors\":{")
-                .append("\"kept\":\"#22c55e\",")
-                .append("\"candidate\":\"#3b82f6\",")
-                .append("\"deleted\":\"#ef4444\",")
-                .append("\"empty\":\"#1e293b\"")
-                .append('}')
-                .append('}');
+        sb.append("]}");
 
         return sb.toString();
     }
@@ -497,9 +621,22 @@ public class WebServerManager {
     private void sendResponse(HttpExchange exchange, int status, String contentType, byte[] bytes) throws IOException {
         exchange.getResponseHeaders().set("Content-Type", contentType);
         exchange.getResponseHeaders().set("Access-Control-Allow-Origin", "*");
-        exchange.sendResponseHeaders(status, bytes.length);
+
+        String acceptEncoding = exchange.getRequestHeaders().getFirst("Accept-Encoding");
+        byte[] body = bytes;
+        if (bytes.length >= 512 && acceptEncoding != null && acceptEncoding.toLowerCase(Locale.ROOT).contains("gzip")) {
+            ByteArrayOutputStream baos = new ByteArrayOutputStream(bytes.length / 4 + 32);
+            try (GZIPOutputStream gzip = new GZIPOutputStream(baos)) {
+                gzip.write(bytes);
+            }
+            body = baos.toByteArray();
+            exchange.getResponseHeaders().set("Content-Encoding", "gzip");
+            exchange.getResponseHeaders().set("Vary", "Accept-Encoding");
+        }
+
+        exchange.sendResponseHeaders(status, body.length);
         try (OutputStream os = exchange.getResponseBody()) {
-            os.write(bytes);
+            os.write(body);
         }
     }
 
@@ -514,16 +651,82 @@ public class WebServerManager {
         return null;
     }
 
-    private String getJsonField(String json) {
-        if (json == null) return "";
-        int idx = json.indexOf("\"" + "action" + "\"");
-        if (idx == -1) return "";
-        int colon = json.indexOf(':', idx);
-        if (colon == -1) return "";
-        int start = json.indexOf('"', colon);
-        if (start == -1) return "";
-        int end = json.indexOf('"', start + 1);
-        if (end == -1) return "";
-        return json.substring(start + 1, end);
+    private static String escapeJson(String input) {
+        if (input == null) return "";
+        StringBuilder sb = new StringBuilder(input.length());
+        for (int i = 0; i < input.length(); i++) {
+            char ch = input.charAt(i);
+            switch (ch) {
+                case '"' -> sb.append("\\\"");
+                case '\\' -> sb.append("\\\\");
+                case '\n' -> sb.append("\\n");
+                case '\r' -> sb.append("\\r");
+                case '\t' -> sb.append("\\t");
+                default -> {
+                    if (ch < 0x20) {
+                        sb.append(String.format("\\u%04x", (int) ch));
+                    } else {
+                        sb.append(ch);
+                    }
+                }
+            }
+        }
+        return sb.toString();
+    }
+
+    private static String extractJsonStringField(String json, String field) {
+        if (json == null || json.isEmpty()) return null;
+        String needle = "\"" + field + "\"";
+        int idx = json.indexOf(needle);
+        if (idx == -1) return null;
+        int colon = json.indexOf(':', idx + needle.length());
+        if (colon == -1) return null;
+        int start = json.indexOf('"', colon + 1);
+        if (start == -1) return null;
+        int end = start + 1;
+        while (end < json.length()) {
+            char c = json.charAt(end);
+            if (c == '\\') {
+                end += 2;
+                continue;
+            }
+            if (c == '"') {
+                return json.substring(start + 1, end);
+            }
+            end++;
+        }
+        return null;
+    }
+
+    private static List<long[]> parseCoordinatePairs(String json, int maxPairs) {
+        List<long[]> result = new ArrayList<>();
+        if (json == null) return result;
+        int regionsKey = json.indexOf("\"regions\"");
+        if (regionsKey == -1) return result;
+        int arrStart = json.indexOf('[', regionsKey);
+        if (arrStart == -1) return result;
+
+        int i = arrStart + 1;
+        int len = json.length();
+        while (i < len && result.size() < maxPairs) {
+            char c = json.charAt(i);
+            if (c == ']') break;
+            if (c == '[') {
+                int pairEnd = json.indexOf(']', i + 1);
+                if (pairEnd == -1) break;
+                int comma = json.indexOf(',', i + 1);
+                if (comma > i && comma < pairEnd) {
+                    try {
+                        int rx = Integer.parseInt(json.substring(i + 1, comma).trim());
+                        int rz = Integer.parseInt(json.substring(comma + 1, pairEnd).trim());
+                        result.add(new long[]{rx, rz});
+                    } catch (NumberFormatException ignored) {}
+                }
+                i = pairEnd + 1;
+            } else {
+                i++;
+            }
+        }
+        return result;
     }
 }

@@ -37,6 +37,7 @@ public record Command(ChunkCleanerPlugin plugin, ChunkProcessor processor,
             case "settings", "setting" -> handleSettings(sender, args);
             case "web" -> handleWeb(sender, args);
             case "reload" -> handleReload(sender);
+            case "map", "quickmap" -> processor.startQuickMap(sender);
             case "scan" -> processor.startDryRun(sender);
             case "start" -> processor.startProcessing(sender);
             case "stop" -> {
@@ -62,12 +63,13 @@ public record Command(ChunkCleanerPlugin plugin, ChunkProcessor processor,
     private void handleProcess(CommandSender sender, String[] args) {
         if (args.length < 2) {
             sender.sendMessage(LanguageUtil.msg(config,
-                    "§eИспользование: §f/cclean process <scan|start|stop|status>",
-                    "§eUsage: §f/cclean process <scan|start|stop|status>"));
+                    "§eИспользование: §f/cclean process <map|scan|start|stop|status>",
+                    "§eUsage: §f/cclean process <map|scan|start|stop|status>"));
             return;
         }
 
         switch (args[1].toLowerCase()) {
+            case "map", "quickmap" -> processor.startQuickMap(sender);
             case "scan" -> processor.startDryRun(sender);
             case "start" -> processor.startProcessing(sender);
             case "stop" -> {
@@ -78,8 +80,8 @@ public record Command(ChunkCleanerPlugin plugin, ChunkProcessor processor,
             }
             case "status" -> processor.printStatus(sender);
             default -> sender.sendMessage(LanguageUtil.msg(config,
-                    "§eИспользование: §f/cclean process <scan|start|stop|status>",
-                    "§eUsage: §f/cclean process <scan|start|stop|status>"));
+                    "§eИспользование: §f/cclean process <map|scan|start|stop|status>",
+                    "§eUsage: §f/cclean process <map|scan|start|stop|status>"));
         }
     }
 
@@ -464,8 +466,8 @@ public record Command(ChunkCleanerPlugin plugin, ChunkProcessor processor,
                 "§6===== ChunkCleaner Команды =====",
                 "§6===== ChunkCleaner Commands ====="));
         sender.sendMessage(LanguageUtil.msg(config,
-                "§e/cclean process <scan|start|stop|status> §7- Управление процессом очистки",
-                "§e/cclean process <scan|start|stop|status> §7- Cleanup process management"));
+                "§e/cclean process <map|scan|start|stop|status> §7- Управление процессом очистки",
+                "§e/cclean process <map|scan|start|stop|status> §7- Cleanup process management"));
         sender.sendMessage(LanguageUtil.msg(config,
                 "§e/cclean settings <time|mode|delay|feedback|language> §7- Настройки плагина",
                 "§e/cclean settings <time|mode|delay|feedback|language> §7- Plugin settings"));
@@ -491,7 +493,7 @@ public record Command(ChunkCleanerPlugin plugin, ChunkProcessor processor,
         } else if (args.length == 2) {
             switch (args[0].toLowerCase()) {
                 case "process" -> StringUtil.copyPartialMatches(args[1],
-                        Arrays.asList("scan", "start", "stop", "status"),
+                        Arrays.asList("map", "scan", "start", "stop", "status"),
                         completions);
                 case "settings", "setting" -> StringUtil.copyPartialMatches(args[1],
                         Arrays.asList("time", "mode", "delay", "feedback", "language"),

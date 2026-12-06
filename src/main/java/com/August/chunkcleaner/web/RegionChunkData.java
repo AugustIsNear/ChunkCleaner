@@ -11,33 +11,55 @@ public class RegionChunkData {
     private int keptCount = 0;
     private int candidateCount = 0;
     private int deletedCount = 0;
+    private int existingCount = 0;
 
     public RegionChunkData(int regX, int regZ) {
         this.regX = regX;
         this.regZ = regZ;
     }
 
-    public synchronized void setAll(byte[] newStates) {
-        if (newStates == null || newStates.length != 1024) return;
+    /**
+     * Replaces all 1024 chunk states and returns the count deltas:
+     * [deltaKept, deltaCandidate, deltaDeleted, deltaExisting].
+     */
+    public synchronized int[] setAll(byte[] newStates) {
+        if (newStates == null || newStates.length != 1024) {
+            return new int[]{0, 0, 0, 0};
+        }
+
+        int oldKept = keptCount;
+        int oldCand = candidateCount;
+        int oldDel = deletedCount;
+        int oldExist = existingCount;
+
         System.arraycopy(newStates, 0, this.states, 0, 1024);
         recalculateCounts();
-    }
 
-    private void incrementCount(byte state) {
-        switch (state) {
-            case ChunkState.KEPT -> keptCount++;
-            case ChunkState.CANDIDATE -> candidateCount++;
-            case ChunkState.DELETED -> deletedCount++;
-        }
+        return new int[]{
+                keptCount - oldKept,
+                candidateCount - oldCand,
+                deletedCount - oldDel,
+                existingCount - oldExist
+        };
     }
 
     private void recalculateCounts() {
-        keptCount = 0;
-        candidateCount = 0;
-        deletedCount = 0;
+        int kept = 0;
+        int cand = 0;
+        int del = 0;
+        int exist = 0;
         for (byte s : states) {
-            incrementCount(s);
+            switch (s) {
+                case ChunkState.KEPT -> kept++;
+                case ChunkState.CANDIDATE -> cand++;
+                case ChunkState.DELETED -> del++;
+                case ChunkState.EXISTING -> exist++;
+            }
         }
+        this.keptCount = kept;
+        this.candidateCount = cand;
+        this.deletedCount = del;
+        this.existingCount = exist;
     }
 
     public synchronized String toBase64() {
@@ -62,5 +84,9 @@ public class RegionChunkData {
 
     public synchronized int getDeletedCount() {
         return deletedCount;
+    }
+
+    public synchronized int getExistingCount() {
+        return existingCount;
     }
 }

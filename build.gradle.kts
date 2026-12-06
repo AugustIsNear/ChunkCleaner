@@ -17,7 +17,9 @@ dependencies {
     paperweight.foliaDevBundle("26.2.build.7-beta")
 
     implementation("com.github.luben:zstd-jni:1.5.5-11")
-    implementation("net.openhft:zero-allocation-hashing:0.16")
+
+    testImplementation("org.junit.jupiter:junit-jupiter:5.11.4")
+    testRuntimeOnly("org.junit.platform:junit-platform-launcher")
 }
 
 java {
@@ -33,6 +35,10 @@ paperweight {
 tasks {
     shadowJar {
         archiveClassifier.set("")
+    }
+
+    test {
+        useJUnitPlatform()
     }
 
     assemble {
