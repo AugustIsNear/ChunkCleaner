@@ -36,6 +36,26 @@ public record Config(ChunkCleanerPlugin plugin) {
         return plugin.getConfig().getStringList("startup_extra_world_folders");
     }
 
+    /** "PREVIEW" (default): cleanup only shows what it would delete. "DELETE": cleanup really deletes. */
+    public String getDeletionMode() {
+        String v = plugin.getConfig().getString("deletion", "preview").trim().toUpperCase();
+        return "DELETE".equals(v) ? "DELETE" : "PREVIEW";
+    }
+
+    public boolean isPreview() {
+        return !"DELETE".equals(getDeletionMode());
+    }
+
+    public void setDeletionMode(String mode) {
+        plugin.getConfig().set("deletion", "DELETE".equalsIgnoreCase(mode) ? "delete" : "preview");
+        plugin.saveConfig();
+    }
+
+    /** In preview mode, repeat the preview pass every n seconds until stopped (0 = run once). */
+    public int getPreviewRepeatSeconds() {
+        return Math.max(0, plugin.getConfig().getInt("preview_repeat_seconds", 30));
+    }
+
     public long getRegionDelayMs() {
         return plugin.getConfig().getLong("region_delay_ms", 10);
     }

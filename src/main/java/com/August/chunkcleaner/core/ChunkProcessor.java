@@ -277,7 +277,8 @@ public class ChunkProcessor {
     }
 
     public void startProcessing(CommandSender sender) {
-        if ("STARTUP".equalsIgnoreCase(config.getMode())) {
+        boolean preview = config.isPreview();
+        if (!preview && "STARTUP".equalsIgnoreCase(config.getMode())) {
             sendFeedback(sender, LanguageUtil.msg(config,
                     "§eРежим STARTUP активен. Очистка файлов произойдет автоматически при перезапуске сервера.",
                     "§eSTARTUP mode is active. Region files will be cleaned automatically during next server reboot."));
@@ -285,10 +286,17 @@ public class ChunkProcessor {
         }
 
         if (isRunning.compareAndSet(false, true)) {
-            sendFeedback(sender, LanguageUtil.msg(config,
-                    "§aЗапуск фоновой очистки чанков...",
-                    "§aStarting background chunk cleanup..."));
-            runRuntimeCleanup(sender);
+            if (preview) {
+                int repeat = config.getPreviewRepeatSeconds();
+                sendFeedback(sender, LanguageUtil.msg(config,
+                        "§bПредпросмотр очистки (ничего не удаляется)" + (repeat > 0 ? ", обновление каждые " + repeat + " сек до /cclean stop" : "") + ". Удаление включается: §e/cclean deletion delete",
+                        "§bCleanup preview (nothing is deleted)" + (repeat > 0 ? ", refreshed every " + repeat + " s until /cclean stop" : "") + ". To really delete: §e/cclean deletion delete"));
+            } else {
+                sendFeedback(sender, LanguageUtil.msg(config,
+                        "§aЗапуск фоновой очистки чанков...",
+                        "§aStarting background chunk cleanup..."));
+            }
+            runRuntimeCleanup(sender, preview);
         } else {
             sendFeedback(sender, LanguageUtil.msg(config,
                     "§cПроцесс уже выполняется! Используйте /cclean status или /cclean stop.",
@@ -616,9 +624,25 @@ public class ChunkProcessor {
      * </ol>
      * One unreadable file is logged and skipped; it never stops the run.
      */
-    private void runRuntimeCleanup(CommandSender sender) {
+    private void resetCycleCounters() {
+        this.currentCycleFiles.set(0);
+        this.currentCycleCandidates.set(0);
+        this.currentCycleDeleted.set(0);
+        this.currentCycleSkipped.set(0);
+        this.skipInUse.set(0);
+        this.skipChanged.set(0);
+        this.skipIoBusy.set(0);
+        this.skipError.set(0);
+        this.startTimeMs = System.currentTimeMillis();
+    }
+
+    /**
+     * @param preview true: run every check of a real cleanup but only mark the chunks that would be deleted
+     *                ({@link ChunkState#WOULD_DELETE}); repeats every {@code preview_repeat_seconds} until stopped.
+     */
+    private void runRuntimeCleanup(CommandSender sender, boolean preview) {
         this.isDryRunCurrent = false;
-        this.currentPhase = "CLEAN";
+        this.currentPhase = preview ? "PREVIEW" : "CLEAN";
         this.currentCycleFiles.set(0);
         this.currentCycleCandidates.set(0);
         this.currentCycleDeleted.set(0);
@@ -634,16 +658,47 @@ public class ChunkProcessor {
         }
 
         Bukkit.getAsyncScheduler().runNow(plugin, _ -> {
+            int pass = 0;
+            try {
+                while (isRunning.get()) {
+                    pass++;
+                    if (pass > 1) resetCycleCounters();
+                    runCleanupPass(sender, preview, pass);
+                    int repeat = config.getPreviewRepeatSeconds();
+                    if (!preview || repeat <= 0) break;
+                    long until = System.currentTimeMillis() + repeat * 1000L;
+                    while (isRunning.get() && System.currentTimeMillis() < until) {
+                        LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(200));
+                    }
+                }
+            } catch (Throwable e) {
+                plugin.getLogger().log(Level.SEVERE, LanguageUtil.msg(config,
+                        "Критическая ошибка при обработке: " + e.getMessage(),
+                        "Critical error during processing: " + e.getMessage()), e);
+            } finally {
+                currentPhase = "IDLE";
+                isRunning.set(false);
+                if (webServerManager != null && webServerManager.isRunning()) {
+                    webServerManager.flushPendingBatchesNow();
+                    webServerManager.broadcastStatus();
+                }
+            }
+        });
+    }
+
+    private void runCleanupPass(CommandSender sender, boolean preview, int pass) {
             long lastProgressReport = System.currentTimeMillis();
             AtomicLong fileErrors = new AtomicLong(0);
             long minInhabited = config.getMinInhabitedTime();
+            // in preview, later passes only update the map; the chat/console summary is sent for the first pass
+            boolean report = !preview || pass == 1;
 
-            try {
+            {
                 List<RegionTask> tasks = collectRuntimeRegionTasks();
                 for (RegionTask task : tasks) {
                     if (!isRunning.get()) break;
                     try {
-                        cleanRegionFile(task, minInhabited);
+                        cleanRegionFile(task, minInhabited, preview);
                     } catch (Throwable e) {
                         long n = fileErrors.incrementAndGet();
                         if (n <= 20) {
@@ -669,7 +724,7 @@ public class ChunkProcessor {
                             webServerManager.broadcastProgress(currentCycleFiles.get(), currentCycleDeleted.get(),
                                     currentCycleSkipped.get(), speed, 0);
                         }
-                        if (config.isProgressFeedbackEnabled()) {
+                        if (report && config.isProgressFeedbackEnabled()) {
                             sendFeedback(sender, LanguageUtil.msg(config,
                                     "§eПрогресс: %d/%d файлов | Удалено: %d | Пропущено: %d | Скорость: %.1f рег/сек",
                                     "§eProgress: %d/%d files | Deleted: %d | Skipped: %d | Speed: %.1f reg/sec",
@@ -686,10 +741,20 @@ public class ChunkProcessor {
                             currentCycleSkipped.get(), (double) currentCycleFiles.get() / totalTimeSec, 0);
                 }
 
-                sendFeedback(sender, LanguageUtil.msg(config,
-                        "§aОчистка завершена за %d сек! Удалено чанков: %d (обработано файлов: %d).",
-                        "§aCleanup completed in %d s! Deleted chunks: %d (processed files: %d).",
-                        totalTimeSec, currentCycleDeleted.get(), currentCycleFiles.get()));
+                if (!report) {
+                    return;
+                }
+                if (preview) {
+                    sendFeedback(sender, LanguageUtil.msg(config,
+                            "§bПредпросмотр за %d сек: будет удалено чанков: %d (обработано файлов: %d). Ничего не удалено.",
+                            "§bPreview in %d s: chunks that would be deleted: %d (processed files: %d). Nothing was deleted.",
+                            totalTimeSec, currentCycleDeleted.get(), currentCycleFiles.get()));
+                } else {
+                    sendFeedback(sender, LanguageUtil.msg(config,
+                            "§aОчистка завершена за %d сек! Удалено чанков: %d (обработано файлов: %d).",
+                            "§aCleanup completed in %d s! Deleted chunks: %d (processed files: %d).",
+                            totalTimeSec, currentCycleDeleted.get(), currentCycleFiles.get()));
+                }
                 if (currentCycleSkipped.get() > 0) {
                     sendFeedback(sender, LanguageUtil.msg(config,
                             "§eПропущено чанков (загружены, используются или изменились): " + currentCycleSkipped.get() + ".",
@@ -704,22 +769,10 @@ public class ChunkProcessor {
                             "§cНе удалось обработать файлов: " + fileErrors.get() + " (подробности в консоли).",
                             "§cFiles that could not be processed: " + fileErrors.get() + " (details in the console)."));
                 }
-            } catch (Throwable e) {
-                plugin.getLogger().log(Level.SEVERE, LanguageUtil.msg(config,
-                        "Критическая ошибка при обработке: " + e.getMessage(),
-                        "Critical error during processing: " + e.getMessage()), e);
-            } finally {
-                currentPhase = "IDLE";
-                isRunning.set(false);
-                if (webServerManager != null && webServerManager.isRunning()) {
-                    webServerManager.flushPendingBatchesNow();
-                    webServerManager.broadcastStatus();
-                }
             }
-        });
     }
 
-    private void cleanRegionFile(RegionTask task, long minInhabited) throws Exception {
+    private void cleanRegionFile(RegionTask task, long minInhabited, boolean preview) throws Exception {
         File file = task.file();
         boolean bLinear = file.getName().endsWith(".b_linear");
         if (bLinear) {
@@ -789,8 +842,12 @@ public class ChunkProcessor {
                 try {
                     Safety safety = isRunning.get() ? checkChunkSafeToDelete(world, level, x, z) : Safety.IN_USE;
                     if (safety == Safety.SAFE) {
-                        scheduleDeleteAllData(level, x, z);
-                        chunkStates[localIndex] = ChunkState.DELETED;
+                        if (preview) {
+                            chunkStates[localIndex] = ChunkState.WOULD_DELETE;
+                        } else {
+                            scheduleDeleteAllData(level, x, z);
+                            chunkStates[localIndex] = ChunkState.DELETED;
+                        }
                         deleted.add(c);
                     } else {
                         chunkStates[localIndex] = ChunkState.SKIPPED;
@@ -813,7 +870,7 @@ public class ChunkProcessor {
         recordAndQueueWeb(world.getName(), task.regX(), task.regZ(), chunkStates);
 
         // 3. B_Linear: make Lophine compact the master file so the freed space is returned to the disk
-        if (bLinear && !deleted.isEmpty() && isRunning.get()) {
+        if (!preview && bLinear && !deleted.isEmpty() && isRunning.get()) {
             compactBufferedLinear(task, deleted);
         }
     }
@@ -864,10 +921,15 @@ public class ChunkProcessor {
         int regionsProcessed = 0;
         int fileErrors = 0;
         long minInhabited = config.getMinInhabitedTime();
+        boolean preview = config.isPreview();
 
-        plugin.getLogger().info(LanguageUtil.msg(config,
-                "Запуск синхронной очистки файлов регионов...",
-                "Starting synchronous region file cleanup..."));
+        plugin.getLogger().info(preview
+                ? LanguageUtil.msg(config,
+                    "Предпросмотр очистки при запуске (deletion: preview): файлы не изменяются...",
+                    "Startup cleanup preview (deletion: preview): no files are changed...")
+                : LanguageUtil.msg(config,
+                    "Запуск синхронной очистки файлов регионов...",
+                    "Starting synchronous region file cleanup..."));
 
         List<File> regionDirs = discoverStartupRegionDirectories();
         for (File regionDir : regionDirs) {
@@ -900,6 +962,10 @@ public class ChunkProcessor {
                                 "File is partly unreadable, left untouched: " + file.getPath()));
                         continue;
                     }
+                    if (preview) {
+                        totalDeleted += scan.indices().cardinality();
+                        continue;
+                    }
                     // entities and POI first: if one of them fails, the terrain stays and nothing is orphaned
                     ChunkFormatHandler.deleteChunks(new File(entitiesDir, file.getName()), scan.indices());
                     ChunkFormatHandler.deleteChunks(new File(poiDir, file.getName()), scan.indices());
@@ -914,10 +980,15 @@ public class ChunkProcessor {
         }
 
         long elapsedMs = System.currentTimeMillis() - start;
-        plugin.getLogger().info(LanguageUtil.msg(config,
-                "Очистка при запуске завершена за %d мс: обработано файлов %d, удалено чанков %d, ошибок %d.",
-                "Startup cleanup completed in %d ms: processed %d files, deleted %d chunks, errors %d.",
-                elapsedMs, regionsProcessed, totalDeleted, fileErrors));
+        plugin.getLogger().info(preview
+                ? LanguageUtil.msg(config,
+                    "Предпросмотр при запуске за %d мс: файлов %d, будет удалено чанков %d, ошибок %d. Ничего не удалено; для удаления: deletion: delete.",
+                    "Startup preview in %d ms: %d files, chunks that would be deleted %d, errors %d. Nothing was deleted; to delete set deletion: delete.",
+                    elapsedMs, regionsProcessed, totalDeleted, fileErrors)
+                : LanguageUtil.msg(config,
+                    "Очистка при запуске завершена за %d мс: обработано файлов %d, удалено чанков %d, ошибок %d.",
+                    "Startup cleanup completed in %d ms: processed %d files, deleted %d chunks, errors %d.",
+                    elapsedMs, regionsProcessed, totalDeleted, fileErrors));
     }
 
     /**

@@ -17,7 +17,8 @@
             --color-deleted: #ef4444;
             --color-existing: #64748b;
             --color-protected: #f59e0b;
-            --color-player: #e879f9;
+            --color-would-delete: #e879f9;
+            --color-player: #67e8f9;
         }
 
         * {
@@ -213,6 +214,38 @@
             background: rgba(239, 68, 68, 0.22);
         }
 
+        .btn-clean.preview {
+            background: rgba(232, 121, 249, 0.12);
+            color: #f0abfc;
+            border-color: rgba(232, 121, 249, 0.35);
+        }
+        .btn-clean.preview:hover {
+            background: rgba(232, 121, 249, 0.22);
+        }
+
+        .header-actions button { white-space: nowrap; }
+
+        .mode-switch {
+            display: inline-flex;
+            border: 1px solid var(--border);
+            border-radius: 6px;
+            overflow: hidden;
+        }
+        .mode-switch button {
+            border: none;
+            border-radius: 0;
+            background: transparent;
+            color: var(--text-dim);
+        }
+        .mode-switch button.active.mode-preview {
+            background: rgba(232, 121, 249, 0.18);
+            color: #f0abfc;
+        }
+        .mode-switch button.active.mode-delete {
+            background: rgba(239, 68, 68, 0.22);
+            color: #fca5a5;
+        }
+
         .btn-stop {
             background: rgba(245, 158, 11, 0.12);
             color: #fbbf24;
@@ -278,6 +311,7 @@
         .dot-kpt { background: var(--color-kept); }
         .dot-exi { background: var(--color-existing); }
         .dot-prt { background: var(--color-protected); }
+        .dot-wdl { background: var(--color-would-delete); }
         .dot-ply { background: var(--color-player); border-radius: 50%; }
 
         #players-panel {
@@ -429,7 +463,11 @@
         <div class="header-actions">
             <button class="btn-map" id="btn-map" title="Мгновенная карта всех существующих чанков без разбора NBT">⚡ Быстрая карта</button>
             <button class="btn-scan" id="btn-scan" title="Быстрая карта + проверка InhabitedTime без удаления">▶ Скан</button>
-            <button class="btn-clean" id="btn-clean" title="Запуск очистки">⚡ Очистка</button>
+            <div class="mode-switch" title="Предпросмотр: очистка только показывает, что будет удалено. Удаление: очистка удаляет чанки.">
+                <button id="mode-preview" class="mode-preview active">👁 Просмотр</button>
+                <button id="mode-delete" class="mode-delete">🗑 Удаление</button>
+            </div>
+            <button class="btn-clean preview" id="btn-clean" title="Предпросмотр очистки: ничего не удаляется">▶ Запуск</button>
             <button class="btn-stop" id="btn-stop" title="Остановить процесс">⏹ Стоп</button>
             <button class="btn-shutdown" id="btn-shutdown" title="Отключить веб-сервер">Выкл Веб</button>
         </div>
@@ -451,8 +489,8 @@
 
     <div class="bottom-bar">
         <div class="legend-tag" id="tag-del" data-type="deleted" title="Кликните для скрытия/показа">
-            <span class="dot-marker dot-del"></span>
-            <span>Удалено: <b id="cnt-del">0</b></span>
+            <span class="dot-marker dot-del" id="dot-del"></span>
+            <span><span id="lbl-del">Удалено</span>: <b id="cnt-del">0</b></span>
         </div>
         <div class="legend-tag" id="tag-can" data-type="candidate" title="Прогноз: кандидаты вдали от игроков. Точный результат видно после очистки. Кликните для скрытия/показа">
             <span class="dot-marker dot-can"></span>
@@ -501,6 +539,8 @@
     const STATE_DELETED = 3;
     const STATE_EXISTING = 4;
     const STATE_SKIPPED = 5;
+    const STATE_WOULD_DELETE = 6;
+    let deletionMode = "PREVIEW";
 
     // Chunks the server holds around a player: view distance plus the ring of lower-status chunks kept
     // around the loaded area (measured on Lophine 26.3: about view distance + 9). Chunks also stay loaded
@@ -517,7 +557,8 @@
         [STATE_CANDIDATE]: [59, 130, 246, 255],
         [STATE_DELETED]:   [239, 68, 68, 255],
         [STATE_EXISTING]:  [100, 116, 139, 215],
-        [STATE_SKIPPED]:   [245, 158, 11, 255]
+        [STATE_SKIPPED]:   [245, 158, 11, 255],
+        [STATE_WOULD_DELETE]: [232, 121, 249, 255]
     };
 
     const TILE_REGIONS = 16;
@@ -596,7 +637,7 @@
     }
 
     function computeDominantColor(reg) {
-        if (reg.d > 0 && visibility.deleted) return "#ef4444";
+        if (reg.d > 0 && visibility.deleted) return deletionMode === "DELETE" ? "#ef4444" : "#e879f9";
         if (reg.c > 0 && visibility.candidate) return "#3b82f6";
         if (reg.k > 0 && visibility.kept) return "#22c55e";
         if (reg.e > 0 && visibility.existing) return "#64748b";
@@ -620,7 +661,7 @@
             if (r.k > 0 && visibility.kept) hasKept = true;
             if (r.e > 0 && visibility.existing) hasExist = true;
         }
-        tile.dominantColor = hasDel ? "#ef4444" : (hasCan ? "#3b82f6" : (hasKept ? "#22c55e" : (hasExist ? "#64748b" : "#1e293b")));
+        tile.dominantColor = hasDel ? (deletionMode === "DELETE" ? "#ef4444" : "#e879f9") : (hasCan ? "#3b82f6" : (hasKept ? "#22c55e" : (hasExist ? "#64748b" : "#1e293b")));
 
         if (!reg.raw) return;
 
@@ -632,7 +673,7 @@
             let state = raw[i];
             if (state === STATE_KEPT && !visibility.kept) state = STATE_EMPTY;
             else if (state === STATE_CANDIDATE && !visibility.candidate) state = STATE_EMPTY;
-            else if (state === STATE_DELETED && !visibility.deleted) state = STATE_EMPTY;
+            else if ((state === STATE_DELETED || state === STATE_WOULD_DELETE) && !visibility.deleted) state = STATE_EMPTY;
             else if (state === STATE_EXISTING && !visibility.existing) state = STATE_EMPTY;
             else if (state === STATE_SKIPPED && !visibility.protected) state = STATE_EMPTY;
 
@@ -938,7 +979,7 @@
                 const sz = centerY + (p.z / 16 - viewZ) * zoom;
                 ctx.beginPath();
                 ctx.arc(sx, sz, 5, 0, Math.PI * 2);
-                ctx.fillStyle = "#e879f9";
+                ctx.fillStyle = "#67e8f9";
                 ctx.fill();
                 ctx.lineWidth = 2;
                 ctx.strokeStyle = "#0a0d14";
@@ -946,7 +987,7 @@
                 const label = p.bot ? `${p.n} (бот)` : p.n;
                 ctx.lineWidth = 3;
                 ctx.strokeText(label, sx + 8, sz + 4);
-                ctx.fillStyle = "#f5d0fe";
+                ctx.fillStyle = "#cffafe";
                 ctx.fillText(label, sx + 8, sz + 4);
             }
             ctx.restore();
@@ -1219,6 +1260,7 @@
                 else { label = "Кандидат: будет удалён"; color = "#3b82f6"; }
                 break;
             case STATE_SKIPPED:   label = "Пропущен при очистке (использовался)"; color = "#f59e0b"; break;
+            case STATE_WOULD_DELETE: label = "Предпросмотр: будет удалён"; color = "#e879f9"; break;
             case STATE_DELETED:   label = "Удален"; color = "#ef4444"; break;
             case STATE_EXISTING:  label = "Существует (ожидает проверки)"; color = "#94a3b8"; break;
         }
@@ -1413,10 +1455,22 @@
         });
 
         evtSource.onerror = () => {
-            setTimeout(() => {
-                if (evtSource.readyState === EventSource.CLOSED) {
-                    connectSSE();
+            setTimeout(async () => {
+                if (evtSource.readyState !== EventSource.CLOSED) return;
+                // Before reconnecting, check the token is still valid: after a server restart the old token is
+                // rejected, and blind retries would get this IP blocked by the brute-force protection.
+                try {
+                    const res = await fetch('/api/status');
+                    if (res.status === 401 || res.status === 429) {
+                        showStoppedOverlay(
+                            res.status === 401 ? "Ссылка устарела" : "Слишком много попыток",
+                            "Сервер перезапускал веб-карту, и старая ссылка больше не действует. Новая ссылка: /cclean web status");
+                        return;
+                    }
+                } catch (e) {
+                    // server unreachable: keep trying
                 }
+                connectSSE();
             }, 3000);
         };
     }
@@ -1432,6 +1486,9 @@
         } else if (data.state === "SCANNING") {
             badge.classList.add("scanning");
             text.textContent = "Сканирование...";
+        } else if (data.state === "PREVIEW") {
+            badge.classList.add("cleaning");
+            text.textContent = "Предпросмотр...";
         } else if (data.state === "CLEANING") {
             badge.classList.add("cleaning");
             text.textContent = "Очистка...";
@@ -1439,6 +1496,8 @@
             text.textContent = "Ожидание";
             document.getElementById('speed-indicator').textContent = "0.0 рег/с";
         }
+
+        if (data.deletionMode) applyDeletionMode(data.deletionMode);
 
         document.getElementById('cnt-kpt').textContent = data.totalKept || 0;
         document.getElementById('cnt-can').textContent = data.totalCandidates || 0;
@@ -1481,6 +1540,13 @@
         requestRender();
     });
 
+    function showStoppedOverlay(title, text) {
+        const ov = document.getElementById('shutdown-overlay');
+        ov.querySelector('h2').textContent = title;
+        ov.querySelector('p').textContent = text;
+        ov.style.display = 'flex';
+    }
+
     async function sendAction(action) {
         if (action === 'quick_map' || action === 'scan') {
             regions.clear();
@@ -1505,8 +1571,44 @@
 
     document.getElementById('btn-map').onclick = () => sendAction('quick_map');
     document.getElementById('btn-scan').onclick = () => sendAction('scan');
+    function applyDeletionMode(mode) {
+        deletionMode = mode;
+        const preview = mode !== "DELETE";
+        document.getElementById('mode-preview').classList.toggle('active', preview);
+        document.getElementById('mode-delete').classList.toggle('active', !preview);
+        const btn = document.getElementById('btn-clean');
+        btn.classList.toggle('preview', preview);
+        btn.textContent = preview ? "▶ Запуск" : "⚡ Очистка";
+        btn.title = preview ? "Предпросмотр очистки: ничего не удаляется, обновляется до «Стоп»" : "Запуск очистки: чанки будут удалены";
+        document.getElementById('lbl-del').textContent = preview ? "Будет удалено (предпросмотр)" : "Удалено";
+        document.getElementById('dot-del').style.background = preview ? "var(--color-would-delete)" : "var(--color-deleted)";
+    }
+
+    async function setDeletionMode(mode) {
+        if (mode === "DELETE" && deletionMode !== "DELETE"
+            && !confirm("Включить режим удаления? Следующий запуск очистки удалит чанки. Текущий предпросмотр будет остановлен.")) {
+            return;
+        }
+        try {
+            const res = await fetch('/api/action', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ action: 'set_deletion', mode: mode.toLowerCase() })
+            });
+            const data = await res.json();
+            if (data.deletionMode) applyDeletionMode(data.deletionMode);
+        } catch (e) {
+            alert("Ошибка выполнения: " + e.message);
+        }
+    }
+
+    document.getElementById('mode-preview').onclick = () => setDeletionMode("PREVIEW");
+    document.getElementById('mode-delete').onclick = () => setDeletionMode("DELETE");
+
     document.getElementById('btn-clean').onclick = () => {
-        if (confirm("Запустить удаление чанков?")) {
+        if (deletionMode !== "DELETE") {
+            sendAction('start');
+        } else if (confirm("Запустить удаление чанков?")) {
             sendAction('start');
         }
     };

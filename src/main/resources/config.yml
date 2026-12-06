@@ -26,6 +26,16 @@ cleanup_mode: "RUNTIME"
 # List other world folders here (relative to the world container, or absolute). Copies and backups are never touched.
 startup_extra_world_folders: []
 
+# Удаление / Deletion:
+# "preview" - очистка ничего не удаляет, а только показывает (на веб-карте и в чате), какие чанки будут удалены
+#             (cleanup deletes nothing, it only shows on the web map and in chat which chunks would be deleted)
+# "delete"  - очистка действительно удаляет чанки (cleanup really deletes chunks)
+deletion: "preview"
+
+# В режиме preview: повторять предпросмотр каждые N секунд до /cclean stop (0 = один раз).
+# In preview mode: repeat the preview every N seconds until /cclean stop (0 = once).
+preview_repeat_seconds: 30
+
 # Задержка между обработкой файлов регионов в миллисекундах.
 # Delay between processing region files in milliseconds.
 # Рекомендуется 5-15 мс для больших миров.

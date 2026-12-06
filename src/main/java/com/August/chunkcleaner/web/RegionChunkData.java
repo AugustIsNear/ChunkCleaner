@@ -52,7 +52,7 @@ public class RegionChunkData {
             switch (s) {
                 case ChunkState.KEPT -> kept++;
                 case ChunkState.CANDIDATE -> cand++;
-                case ChunkState.DELETED -> del++;
+                case ChunkState.DELETED, ChunkState.WOULD_DELETE -> del++;
                 case ChunkState.EXISTING -> exist++;
             }
         }

@@ -191,7 +191,7 @@ public class WebServerManager {
         IpAttempt att = failedAttempts.computeIfAbsent(clientIp, _ -> new IpAttempt());
         synchronized (att) {
             att.count++;
-            if (att.count >= 5) {
+            if (att.count >= 20) { // the 128-bit token cannot be guessed; this only stops floods
                 att.blockedUntil = now + 15 * 60 * 1000L;
                 plugin.getLogger().warning("IP " + clientIp + " временно заблокирован на 15 минут за попытки подбора токена Web UI.");
             }
@@ -435,6 +435,20 @@ public class WebServerManager {
                 broadcastStatus();
                 sendResponse(exchange, 200, "application/json", "{\"status\":\"ok\",\"action\":\"clear_map\"}");
             }
+            case "set_deletion" -> {
+                String mode = extractJsonStringField(body, "mode");
+                if (mode == null || !(mode.equalsIgnoreCase("preview") || mode.equalsIgnoreCase("delete"))) {
+                    sendResponse(exchange, 400, "application/json", "{\"error\":\"mode must be preview or delete\"}");
+                    return;
+                }
+                if (!mode.equalsIgnoreCase(config.getDeletionMode()) && processor.isRunning() && !processor.isDryRunCurrent()) {
+                    processor.stopAllTasks(); // a running preview never turns into a deletion by itself
+                }
+                config.setDeletionMode(mode);
+                plugin.getLogger().info("Deletion mode set to " + config.getDeletionMode() + " from the web map");
+                broadcastStatus();
+                sendResponse(exchange, 200, "application/json", "{\"status\":\"ok\",\"deletionMode\":\"" + config.getDeletionMode() + "\"}");
+            }
             case "shutdown" -> {
                 sendResponse(exchange, 200, "application/json", "{\"status\":\"ok\",\"action\":\"shutdown\"}");
                 plugin.getServer().getAsyncScheduler().runDelayed(plugin, _ -> stop(), 500, TimeUnit.MILLISECONDS);
@@ -664,7 +678,8 @@ public class WebServerManager {
         boolean running = processor != null && processor.isRunning();
         boolean dryRun = processor != null && processor.isDryRunCurrent();
         String phase = processor != null ? processor.getCurrentPhase() : "IDLE";
-        String state = !running ? "IDLE" : ("QUICK_MAP".equals(phase) ? "MAPPING" : (dryRun ? "SCANNING" : "CLEANING"));
+        String state = !running ? "IDLE" : ("QUICK_MAP".equals(phase) ? "MAPPING"
+                : (dryRun ? "SCANNING" : ("PREVIEW".equals(phase) ? "PREVIEW" : "CLEANING")));
 
         long cycleDeleted = processor != null ? (processor.isDryRunCurrent() ? 0 : processor.getCurrentCycleDeleted()) : 0;
 
@@ -674,6 +689,7 @@ public class WebServerManager {
                 .append("\"phase\":\"").append(phase).append("\",")
                 .append("\"isRunning\":").append(running).append(',')
                 .append("\"isDryRun\":").append(dryRun).append(',')
+                .append("\"deletionMode\":\"").append(config.getDeletionMode()).append("\",")
                 .append("\"totalKept\":").append(tracker.getGlobalKept()).append(',')
                 .append("\"totalCandidates\":").append(tracker.getGlobalCandidates()).append(',')
                 .append("\"totalDeleted\":").append(cycleDeleted).append(',')

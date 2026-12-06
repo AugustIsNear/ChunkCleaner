@@ -49,6 +49,7 @@ public record Command(ChunkCleanerPlugin plugin, ChunkProcessor processor,
             case "status" -> processor.printStatus(sender);
             case "time" -> handleTime(sender, args, 1);
             case "mode" -> handleMode(sender, args, 1);
+            case "deletion", "delete-mode" -> handleDeletion(sender, args, 1);
             case "delay" -> handleDelay(sender, args, 1);
             case "feedback" -> handleFeedback(sender, args, 1);
             case "lang", "language" -> handleLanguage(sender, args, 1);
@@ -99,6 +100,10 @@ public record Command(ChunkCleanerPlugin plugin, ChunkProcessor processor,
                     "§e/cclean settings mode <startup|runtime> §7(current: §a%s§7)",
                     config.getMode()));
             sender.sendMessage(LanguageUtil.msg(config,
+                    "§e/cclean settings deletion <preview|delete> §7(текущий: §a%s§7; preview только показывает)",
+                    "§e/cclean settings deletion <preview|delete> §7(current: §a%s§7; preview only shows)",
+                    config.getDeletionMode().toLowerCase()));
+            sender.sendMessage(LanguageUtil.msg(config,
                     "§e/cclean settings delay <мс> §7(текущая: §a%d мс§7)",
                     "§e/cclean settings delay <ms> §7(current: §a%d ms§7)",
                     config.getRegionDelayMs()));
@@ -117,12 +122,13 @@ public record Command(ChunkCleanerPlugin plugin, ChunkProcessor processor,
         switch (args[1].toLowerCase()) {
             case "time" -> handleTime(sender, args, 2);
             case "mode" -> handleMode(sender, args, 2);
+            case "deletion", "delete-mode" -> handleDeletion(sender, args, 2);
             case "delay" -> handleDelay(sender, args, 2);
             case "feedback" -> handleFeedback(sender, args, 2);
             case "lang", "language" -> handleLanguage(sender, args, 2);
             default -> sender.sendMessage(LanguageUtil.msg(config,
-                    "§eИспользование: §f/cclean settings <time|mode|delay|feedback|language> [значение]",
-                    "§eUsage: §f/cclean settings <time|mode|delay|feedback|language> [value]"));
+                    "§eИспользование: §f/cclean settings <time|mode|deletion|delay|feedback|language> [значение]",
+                    "§eUsage: §f/cclean settings <time|mode|deletion|delay|feedback|language> [value]"));
         }
     }
 
@@ -174,6 +180,36 @@ public record Command(ChunkCleanerPlugin plugin, ChunkProcessor processor,
                     "§eИспользование: §f/cclean settings mode <startup|runtime> §7(текущий: §a%s§7)",
                     "§eUsage: §f/cclean settings mode <startup|runtime> §7(current: §a%s§7)",
                     config.getMode()));
+        }
+    }
+
+    private void handleDeletion(CommandSender sender, String[] args, int valIdx) {
+        if (args.length > valIdx && (args[valIdx].equalsIgnoreCase("preview") || args[valIdx].equalsIgnoreCase("delete"))) {
+            String mode = args[valIdx].toUpperCase();
+            boolean changed = !mode.equals(config.getDeletionMode());
+            if (changed && processor.isRunning() && !processor.isDryRunCurrent()) {
+                // never let a running preview turn into a deletion (or the other way round) by itself
+                processor.stopAllTasks();
+                sender.sendMessage(LanguageUtil.msg(config,
+                        "§eТекущий процесс остановлен из-за смены режима.",
+                        "§eThe running process was stopped because the mode changed."));
+            }
+            config.setDeletionMode(mode);
+            if (webServerManager != null && webServerManager.isRunning()) {
+                webServerManager.broadcastStatus();
+            }
+            sender.sendMessage(config.isPreview()
+                    ? LanguageUtil.msg(config,
+                        "§bРежим: предпросмотр. Очистка только показывает, какие чанки будут удалены.",
+                        "§bMode: preview. Cleanup only shows which chunks would be deleted.")
+                    : LanguageUtil.msg(config,
+                        "§cРежим: удаление. Следующая очистка (/cclean start) удалит чанки.",
+                        "§cMode: delete. The next cleanup (/cclean start) deletes chunks."));
+        } else {
+            sender.sendMessage(LanguageUtil.msg(config,
+                    "§eИспользование: §f/cclean deletion <preview|delete> §7(текущий: §a%s§7)",
+                    "§eUsage: §f/cclean deletion <preview|delete> §7(current: §a%s§7)",
+                    config.getDeletionMode().toLowerCase()));
         }
     }
 
@@ -488,7 +524,7 @@ public record Command(ChunkCleanerPlugin plugin, ChunkProcessor processor,
 
         if (args.length == 1) {
             StringUtil.copyPartialMatches(args[0],
-                    Arrays.asList("process", "settings", "web", "reload"),
+                    Arrays.asList("process", "settings", "web", "reload", "deletion"),
                     completions);
         } else if (args.length == 2) {
             switch (args[0].toLowerCase()) {
@@ -496,8 +532,10 @@ public record Command(ChunkCleanerPlugin plugin, ChunkProcessor processor,
                         Arrays.asList("map", "scan", "start", "stop", "status"),
                         completions);
                 case "settings", "setting" -> StringUtil.copyPartialMatches(args[1],
-                        Arrays.asList("time", "mode", "delay", "feedback", "language"),
+                        Arrays.asList("time", "mode", "deletion", "delay", "feedback", "language"),
                         completions);
+                case "deletion" -> StringUtil.copyPartialMatches(args[1],
+                        Arrays.asList("preview", "delete"), completions);
                 case "web" -> StringUtil.copyPartialMatches(args[1],
                         Arrays.asList("start", "stop", "status", "port", "host", "timeout", "autostart"),
                         completions);
@@ -515,6 +553,8 @@ public record Command(ChunkCleanerPlugin plugin, ChunkProcessor processor,
                                 Arrays.asList("0", "20", "1200", "6000"), completions);
                         case "mode" -> StringUtil.copyPartialMatches(args[2],
                                 Arrays.asList("STARTUP", "RUNTIME"), completions);
+                        case "deletion" -> StringUtil.copyPartialMatches(args[2],
+                                Arrays.asList("preview", "delete"), completions);
                         case "delay" -> StringUtil.copyPartialMatches(args[2],
                                 Arrays.asList("0", "5", "10", "20"), completions);
                         case "feedback" -> StringUtil.copyPartialMatches(args[2],
