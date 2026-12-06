@@ -679,11 +679,13 @@ public class ChunkProcessor {
                     }
                 }
 
+                long totalTimeSec = Math.max(1, (System.currentTimeMillis() - startTimeMs) / 1000);
                 if (webServerManager != null && webServerManager.isRunning()) {
                     webServerManager.flushPendingBatchesNow();
+                    webServerManager.broadcastProgress(currentCycleFiles.get(), currentCycleDeleted.get(),
+                            currentCycleSkipped.get(), (double) currentCycleFiles.get() / totalTimeSec, 0);
                 }
 
-                long totalTimeSec = Math.max(1, (System.currentTimeMillis() - startTimeMs) / 1000);
                 sendFeedback(sender, LanguageUtil.msg(config,
                         "§aОчистка завершена за %d сек! Удалено чанков: %d (обработано файлов: %d).",
                         "§aCleanup completed in %d s! Deleted chunks: %d (processed files: %d).",
@@ -752,7 +754,7 @@ public class ChunkProcessor {
                 try {
                     current = futures.get(i).get(60, TimeUnit.SECONDS);
                 } catch (Exception e) {
-                    chunkStates[localIndex] = ChunkState.KEPT;
+                    chunkStates[localIndex] = ChunkState.SKIPPED;
                     currentCycleSkipped.incrementAndGet();
                     skipError.incrementAndGet();
                     continue;
@@ -791,12 +793,12 @@ public class ChunkProcessor {
                         chunkStates[localIndex] = ChunkState.DELETED;
                         deleted.add(c);
                     } else {
-                        chunkStates[localIndex] = ChunkState.KEPT;
+                        chunkStates[localIndex] = ChunkState.SKIPPED;
                         currentCycleSkipped.incrementAndGet();
                         (safety == Safety.IO_BUSY ? skipIoBusy : safety == Safety.ERROR ? skipError : skipInUse).incrementAndGet();
                     }
                 } catch (Throwable t) {
-                    chunkStates[localIndex] = ChunkState.KEPT;
+                    chunkStates[localIndex] = ChunkState.SKIPPED;
                     currentCycleSkipped.incrementAndGet();
                     skipError.incrementAndGet();
                 } finally {

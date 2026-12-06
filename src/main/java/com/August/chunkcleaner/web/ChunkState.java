@@ -7,6 +7,8 @@ public final class ChunkState {
     public static final byte CANDIDATE = 2;
     public static final byte DELETED = 3;
     public static final byte EXISTING = 4;
+    /** Candidate left alone during cleanup because the server was using it (loaded near a player, I/O pending). */
+    public static final byte SKIPPED = 5;
 
     private ChunkState() {}
 }

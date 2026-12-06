@@ -16,6 +16,8 @@
             --color-candidate: #3b82f6;
             --color-deleted: #ef4444;
             --color-existing: #64748b;
+            --color-protected: #f59e0b;
+            --color-player: #e879f9;
         }
 
         * {
@@ -275,6 +277,43 @@
         .dot-can { background: var(--color-candidate); }
         .dot-kpt { background: var(--color-kept); }
         .dot-exi { background: var(--color-existing); }
+        .dot-prt { background: var(--color-protected); }
+        .dot-ply { background: var(--color-player); border-radius: 50%; }
+
+        #players-panel {
+            position: absolute;
+            top: 70px;
+            right: 12px;
+            z-index: 100;
+            min-width: 190px;
+            max-height: 45vh;
+            overflow-y: auto;
+            padding: 8px 10px;
+            background: var(--bg-panel);
+            backdrop-filter: blur(10px);
+            border: 1px solid var(--border);
+            border-radius: 8px;
+            font-size: 12px;
+        }
+        #players-panel h3 {
+            margin: 0 0 6px;
+            font-size: 12px;
+            font-weight: 600;
+            color: var(--text-dim);
+        }
+        .player-row {
+            display: flex;
+            justify-content: space-between;
+            gap: 10px;
+            padding: 3px 4px;
+            border-radius: 4px;
+            cursor: pointer;
+        }
+        .player-row:hover { background: rgba(148, 163, 184, 0.12); }
+        .player-row .pname { color: var(--color-player); font-weight: 600; }
+        .player-row .pbot { color: var(--text-dim); font-weight: 400; font-size: 10px; margin-left: 4px; }
+        .player-row .pcoord { color: var(--text-dim); font-family: monospace; }
+        .player-row.other-world .pname { color: var(--text-dim); }
 
         .divider {
             width: 1px;
@@ -398,6 +437,11 @@
 
     <canvas id="map-canvas"></canvas>
 
+    <div id="players-panel">
+        <h3>Игроки онлайн</h3>
+        <div id="players-list"><div class="pcoord" style="color:var(--text-dim)">нет игроков</div></div>
+    </div>
+
     <div id="inspector">
         <div id="insp-badge" style="font-weight:700;margin-bottom:2px;">Кандидат</div>
         <div>Чанк: <b id="insp-chunk">0, 0</b></div>
@@ -410,9 +454,13 @@
             <span class="dot-marker dot-del"></span>
             <span>Удалено: <b id="cnt-del">0</b></span>
         </div>
-        <div class="legend-tag" id="tag-can" data-type="candidate" title="Кликните для скрытия/показа">
+        <div class="legend-tag" id="tag-can" data-type="candidate" title="Прогноз: кандидаты вдали от игроков. Точный результат видно после очистки. Кликните для скрытия/показа">
             <span class="dot-marker dot-can"></span>
-            <span>Кандидаты: <b id="cnt-can">0</b></span>
+            <span>Будут удалены: <b id="cnt-will">0</b> <span style="opacity:.6">из <b id="cnt-can">0</b></span></span>
+        </div>
+        <div class="legend-tag" id="tag-prt" data-type="protected" title="Кандидаты рядом с игроками: сервер держит их загруженными, очистка их пропустит. Кликните для скрытия/показа">
+            <span class="dot-marker dot-prt"></span>
+            <span>У игроков / пропущены: <b id="cnt-prt">0</b> / <b id="cnt-skp">0</b></span>
         </div>
         <div class="legend-tag" id="tag-kpt" data-type="kept" title="Кликните для скрытия/показа">
             <span class="dot-marker dot-kpt"></span>
@@ -421,6 +469,10 @@
         <div class="legend-tag" id="tag-exi" data-type="existing" title="Кликните для скрытия/показа">
             <span class="dot-marker dot-exi"></span>
             <span>Существуют: <b id="cnt-exi">0</b></span>
+        </div>
+        <div class="legend-tag" id="tag-ply" data-type="players" title="Кликните для скрытия/показа">
+            <span class="dot-marker dot-ply"></span>
+            <span>Игроки: <b id="cnt-ply">0</b></span>
         </div>
         <div class="divider"></div>
         <div class="speed-tag" id="speed-indicator">0.0 рег/с</div>
@@ -448,13 +500,24 @@
     const STATE_CANDIDATE = 2;
     const STATE_DELETED = 3;
     const STATE_EXISTING = 4;
+    const STATE_SKIPPED = 5;
+
+    // Chunks the server holds around a player: view distance plus the ring of lower-status chunks kept
+    // around the loaded area (measured on Lophine 26.3: about view distance + 9). Chunks also stay loaded
+    // for a while after a player leaves (Paper delays unloads ~10 s, and moving players leave lower-status chunks behind for longer), so the last TRAIL_MS of positions count.
+    const PROTECT_MARGIN = 9;
+    const TRAIL_MS = 30000;
+    let players = [];                 // latest snapshot from the server
+    const playerTrail = new Map();    // name -> [{w, cx, cz, r, t}]
+    let protectedRects = [];          // [{minX, maxX, minZ, maxZ}] in chunks, current world
 
     const COLOR_PALETTE = {
         [STATE_EMPTY]:     [25, 33, 50, 100],
         [STATE_KEPT]:      [34, 197, 94, 255],
         [STATE_CANDIDATE]: [59, 130, 246, 255],
         [STATE_DELETED]:   [239, 68, 68, 255],
-        [STATE_EXISTING]:  [100, 116, 139, 215]
+        [STATE_EXISTING]:  [100, 116, 139, 215],
+        [STATE_SKIPPED]:   [245, 158, 11, 255]
     };
 
     const TILE_REGIONS = 16;
@@ -484,7 +547,9 @@
         kept: true,
         candidate: true,
         deleted: true,
-        existing: true
+        existing: true,
+        protected: true,
+        players: true
     };
 
     function resizeCanvas() {
@@ -569,6 +634,7 @@
             else if (state === STATE_CANDIDATE && !visibility.candidate) state = STATE_EMPTY;
             else if (state === STATE_DELETED && !visibility.deleted) state = STATE_EMPTY;
             else if (state === STATE_EXISTING && !visibility.existing) state = STATE_EMPTY;
+            else if (state === STATE_SKIPPED && !visibility.protected) state = STATE_EMPTY;
 
             const color = COLOR_PALETTE[state] || COLOR_PALETTE[STATE_EMPTY];
             const p = i * 4;
@@ -813,6 +879,170 @@
                 }
             }
         }
+
+        drawPlayerOverlay(centerX, centerY, minChunkX, maxChunkX, minChunkZ, maxChunkZ);
+    }
+
+    function chunkState(cx, cz) {
+        const reg = regions.get(`${Math.floor(cx / 32)},${Math.floor(cz / 32)}`);
+        if (!reg || !reg.raw) return STATE_EMPTY;
+        return reg.raw[((((cz % 32) + 32) % 32) << 5) | (((cx % 32) + 32) % 32)];
+    }
+
+    function isProtected(cx, cz) {
+        for (const r of protectedRects) {
+            if (cx >= r.minX && cx <= r.maxX && cz >= r.minZ && cz <= r.maxZ) return true;
+        }
+        return false;
+    }
+
+    function drawPlayerOverlay(centerX, centerY, minChunkX, maxChunkX, minChunkZ, maxChunkZ) {
+        // candidates next to players: the cleanup will skip them -> paint them amber
+        if (visibility.protected && visibility.candidate && zoom >= 1.5) {
+            ctx.fillStyle = "rgba(245, 158, 11, 0.95)";
+            const seen = new Set();
+            for (const r of protectedRects) {
+                const x0 = Math.max(r.minX, Math.floor(minChunkX)), x1 = Math.min(r.maxX, Math.ceil(maxChunkX));
+                const z0 = Math.max(r.minZ, Math.floor(minChunkZ)), z1 = Math.min(r.maxZ, Math.ceil(maxChunkZ));
+                for (let cx = x0; cx <= x1; cx++) {
+                    for (let cz = z0; cz <= z1; cz++) {
+                        const key = cx * 4000003 + cz;
+                        if (seen.has(key)) continue;
+                        seen.add(key);
+                        if (chunkState(cx, cz) === STATE_CANDIDATE) {
+                            ctx.fillRect(centerX + (cx - viewX) * zoom, centerY + (cz - viewZ) * zoom, Math.max(1, zoom), Math.max(1, zoom));
+                        }
+                    }
+                }
+            }
+        }
+        if (visibility.protected) {
+            ctx.save();
+            ctx.strokeStyle = "rgba(245, 158, 11, 0.55)";
+            ctx.fillStyle = "rgba(245, 158, 11, 0.06)";
+            ctx.lineWidth = 1;
+            for (const r of protectedRects) {
+                const sx = centerX + (r.minX - viewX) * zoom, sz = centerY + (r.minZ - viewZ) * zoom;
+                const w = (r.maxX - r.minX + 1) * zoom, h = (r.maxZ - r.minZ + 1) * zoom;
+                ctx.fillRect(sx, sz, w, h);
+                if (r.current) ctx.strokeRect(sx, sz, w, h);
+            }
+            ctx.restore();
+        }
+        if (visibility.players) {
+            ctx.save();
+            ctx.font = "bold 11px sans-serif";
+            for (const p of players) {
+                if (p.w !== currentWorld) continue;
+                const sx = centerX + (p.x / 16 - viewX) * zoom;
+                const sz = centerY + (p.z / 16 - viewZ) * zoom;
+                ctx.beginPath();
+                ctx.arc(sx, sz, 5, 0, Math.PI * 2);
+                ctx.fillStyle = "#e879f9";
+                ctx.fill();
+                ctx.lineWidth = 2;
+                ctx.strokeStyle = "#0a0d14";
+                ctx.stroke();
+                const label = p.bot ? `${p.n} (бот)` : p.n;
+                ctx.lineWidth = 3;
+                ctx.strokeText(label, sx + 8, sz + 4);
+                ctx.fillStyle = "#f5d0fe";
+                ctx.fillText(label, sx + 8, sz + 4);
+            }
+            ctx.restore();
+        }
+    }
+
+    function updatePlayers(list) {
+        players = list;
+        const now = Date.now();
+        for (const p of list) {
+            let trail = playerTrail.get(p.n);
+            if (!trail) { trail = []; playerTrail.set(p.n, trail); }
+            trail.push({ w: p.w, cx: Math.floor(p.x / 16), cz: Math.floor(p.z / 16), r: (p.vd || 10) + PROTECT_MARGIN, t: now });
+        }
+        for (const [name, trail] of playerTrail) {
+            while (trail.length && now - trail[0].t > TRAIL_MS) trail.shift();
+            if (!trail.length) playerTrail.delete(name);
+        }
+        // one rectangle per distinct trail position in the current world
+        const rects = [];
+        const keys = new Set();
+        for (const trail of playerTrail.values()) {
+            for (let i = 0; i < trail.length; i++) {
+                const e = trail[i];
+                if (e.w !== currentWorld) continue;
+                const key = `${e.cx},${e.cz},${e.r}`;
+                if (keys.has(key)) continue;
+                keys.add(key);
+                rects.push({ minX: e.cx - e.r, maxX: e.cx + e.r, minZ: e.cz - e.r, maxZ: e.cz + e.r, current: i === trail.length - 1 });
+            }
+        }
+        protectedRects = rects;
+        updateForecastCounts();
+        renderPlayerList();
+        requestRender();
+    }
+
+    function updateForecastCounts() {
+        const seen = new Set();
+        let prot = 0;
+        for (const r of protectedRects) {
+            for (let cx = r.minX; cx <= r.maxX; cx++) {
+                for (let cz = r.minZ; cz <= r.maxZ; cz++) {
+                    const key = cx * 4000003 + cz;
+                    if (seen.has(key)) continue;
+                    seen.add(key);
+                    if (chunkState(cx, cz) === STATE_CANDIDATE) prot++;
+                }
+            }
+        }
+        const cand = parseInt(document.getElementById('cnt-can').textContent, 10) || 0;
+        document.getElementById('cnt-prt').textContent = prot;
+        document.getElementById('cnt-will').textContent = Math.max(0, cand - prot);
+        document.getElementById('cnt-ply').textContent = players.length;
+    }
+
+    function renderPlayerList() {
+        const box = document.getElementById('players-list');
+        box.innerHTML = '';
+        if (players.length === 0) {
+            const empty = document.createElement('div');
+            empty.className = 'pcoord';
+            empty.textContent = 'нет игроков';
+            box.appendChild(empty);
+            return;
+        }
+        const sorted = [...players].sort((a, b) => a.n.localeCompare(b.n));
+        for (const p of sorted) {
+            const row = document.createElement('div');
+            row.className = 'player-row' + (p.w !== currentWorld ? ' other-world' : '');
+            const name = document.createElement('span');
+            name.className = 'pname';
+            name.textContent = p.n;
+            if (p.bot) {
+                const tag = document.createElement('span');
+                tag.className = 'pbot';
+                tag.textContent = 'бот';
+                name.appendChild(tag);
+            }
+            const coord = document.createElement('span');
+            coord.className = 'pcoord';
+            coord.textContent = p.w !== currentWorld ? p.w : `${Math.round(p.x)}, ${Math.round(p.z)}`;
+            row.title = `${p.w}: X ${Math.round(p.x)}, Z ${Math.round(p.z)}`;
+            row.append(name, coord);
+            row.onclick = () => {
+                if (p.w !== currentWorld) {
+                    const select = document.getElementById('world-select');
+                    if ([...select.options].some(o => o.value === p.w)) {
+                        select.value = p.w;
+                        select.dispatchEvent(new Event('change'));
+                    }
+                }
+                setView(p.x / 16, p.z / 16, Math.max(zoom, 6));
+            };
+            box.appendChild(row);
+        }
     }
 
     let isDragging = false;
@@ -984,7 +1214,11 @@
         let label = "Пустой", color = "#94a3b8";
         switch (state) {
             case STATE_KEPT:      label = "Сохранен (Живой)"; color = "#22c55e"; break;
-            case STATE_CANDIDATE: label = "Кандидат на удаление"; color = "#3b82f6"; break;
+            case STATE_CANDIDATE:
+                if (isProtected(chunkX, chunkZ)) { label = "Кандидат рядом с игроком (будет пропущен)"; color = "#f59e0b"; }
+                else { label = "Кандидат: будет удалён"; color = "#3b82f6"; }
+                break;
+            case STATE_SKIPPED:   label = "Пропущен при очистке (использовался)"; color = "#f59e0b"; break;
             case STATE_DELETED:   label = "Удален"; color = "#ef4444"; break;
             case STATE_EXISTING:  label = "Существует (ожидает проверки)"; color = "#94a3b8"; break;
         }
@@ -1146,6 +1380,13 @@
             if (data.candidates !== undefined) document.getElementById('cnt-can').textContent = data.candidates;
             if (data.deleted !== undefined) document.getElementById('cnt-del').textContent = data.deleted;
             if (data.existing !== undefined) document.getElementById('cnt-exi').textContent = data.existing;
+            if (data.skipped !== undefined) document.getElementById('cnt-skp').textContent = data.skipped;
+            updateForecastCounts();
+        });
+
+        evtSource.addEventListener('players', (e) => {
+            const data = JSON.parse(e.data);
+            updatePlayers(data.players || []);
         });
 
         evtSource.addEventListener('regions_batch', (e) => {
@@ -1203,6 +1444,7 @@
         document.getElementById('cnt-can').textContent = data.totalCandidates || 0;
         document.getElementById('cnt-del').textContent = data.totalDeleted || 0;
         document.getElementById('cnt-exi').textContent = data.totalExisting || 0;
+        updateForecastCounts();
 
         if ((data.totalRegions || 0) === 0 && regions.size > 0) {
             regions.clear();
@@ -1235,6 +1477,7 @@
         pendingRequests.clear();
         initialFitDone = false;
         loadInitialWorldData();
+        updatePlayers(players);
         requestRender();
     });
 
