@@ -34,8 +34,22 @@ public class WebServerManager {
     private ScheduledExecutorService schedulerExecutor;
 
     private final AtomicBoolean isRunning = new AtomicBoolean(false);
-    private String authToken;
     private int boundPort = 8765;
+
+    /*
+     * Access control. The map shows where players are, so access must not outlive the admin who asked for it:
+     * - every printed link carries a one-time token that expires after LINK_TTL_MS; it can only be exchanged once
+     *   for a session (a link copied from chat history or latest.log afterwards is useless);
+     * - the session id lives only in an HttpOnly cookie, never in a URL, and dies when the web server stops;
+     * - the API accepts nothing but that cookie.
+     */
+    private static final long LINK_TTL_MS = 10 * 60 * 1000L;
+    private static final int MAX_LINKS = 32;
+    private static final int MAX_SESSIONS = 16;
+    private static final String SESSION_COOKIE = "ccleaner_session";
+    private static final SecureRandom RANDOM = new SecureRandom();
+    private final Map<String, Long> linkTokens = new ConcurrentHashMap<>();
+    private final Map<String, Long> sessions = new ConcurrentHashMap<>();
 
     private volatile long lastActivityTime = System.currentTimeMillis();
     private final List<OutputStream> sseClients = new CopyOnWriteArrayList<>();
@@ -72,19 +86,19 @@ public class WebServerManager {
         }
 
         try {
-            byte[] tokenBytes = new byte[16];
-            new SecureRandom().nextBytes(tokenBytes);
-            StringBuilder sbToken = new StringBuilder(32);
-            for (byte b : tokenBytes) {
-                sbToken.append(String.format("%02x", b));
-            }
-            this.authToken = sbToken.toString();
+            linkTokens.clear();
+            sessions.clear();
             this.boundPort = port > 0 ? port : config.getWebPort();
 
             String host = config.getWebHost();
             InetSocketAddress address = host.isBlank() || "0.0.0.0".equals(host)
                     ? new InetSocketAddress(boundPort)
                     : new InetSocketAddress(InetAddress.getByName(host), boundPort);
+            if (!address.getAddress().isLoopbackAddress()) {
+                plugin.getLogger().warning("Web UI listens on " + address + " over plain HTTP: anyone on that network "
+                        + "path can read the map traffic, including player positions. Prefer web.host 127.0.0.1 with an "
+                        + "SSH tunnel, or put an HTTPS reverse proxy in front.");
+            }
 
             this.server = HttpServer.create(address, 128);
             this.executor = Executors.newCachedThreadPool(r -> {
@@ -126,6 +140,9 @@ public class WebServerManager {
         }
         sseClients.clear();
         failedAttempts.clear();
+        linkTokens.clear();
+        sessions.clear();
+        playerPositions.clear();
 
         if (schedulerExecutor != null) {
             schedulerExecutor.shutdownNow();
@@ -155,8 +172,48 @@ public class WebServerManager {
         return boundPort;
     }
 
+    /** Returns a fresh one-time link (valid for 10 minutes, usable once). Show it only to the sender who asked. */
     public String getWebUrl() {
-        return "http://localhost:" + boundPort + "/?token=" + authToken;
+        long now = System.currentTimeMillis();
+        linkTokens.values().removeIf(exp -> exp < now);
+        if (linkTokens.size() >= MAX_LINKS) {
+            linkTokens.clear(); // only admins create links; never let them pile up
+        }
+        String token = randomHex(16);
+        linkTokens.put(token, now + LINK_TTL_MS);
+        return "http://localhost:" + boundPort + "/?token=" + token;
+    }
+
+    private static String randomHex(int bytes) {
+        byte[] b = new byte[bytes];
+        RANDOM.nextBytes(b);
+        StringBuilder sb = new StringBuilder(bytes * 2);
+        for (byte x : b) sb.append(String.format("%02x", x));
+        return sb.toString();
+    }
+
+    /** Consumes a one-time link token. Constant-time comparison against every live token. */
+    private boolean redeemLinkToken(String presented) {
+        if (presented == null) return false;
+        long now = System.currentTimeMillis();
+        String match = null;
+        for (Map.Entry<String, Long> e : linkTokens.entrySet()) {
+            if (constantTimeEquals(e.getKey(), presented) && e.getValue() >= now) {
+                match = e.getKey();
+            }
+        }
+        return match != null && linkTokens.remove(match) != null;
+    }
+
+    private String createSession() {
+        if (sessions.size() >= MAX_SESSIONS) {
+            // drop the oldest session
+            sessions.entrySet().stream().min(Map.Entry.comparingByValue())
+                    .ifPresent(e -> sessions.remove(e.getKey()));
+        }
+        String id = randomHex(32);
+        sessions.put(id, System.currentTimeMillis());
+        return id;
     }
 
     private void registerRoutes() {
@@ -169,68 +226,67 @@ public class WebServerManager {
         server.createContext("/api/action", this::handleAction);
     }
 
-    private boolean checkAuthAndRateLimit(HttpExchange exchange) throws IOException {
+    private String clientIp(HttpExchange exchange) {
         InetSocketAddress remote = exchange.getRemoteAddress();
         InetAddress addr = remote != null ? remote.getAddress() : null;
-        String clientIp = addr != null ? addr.getHostAddress() : "unknown";
-        long now = System.currentTimeMillis();
+        return addr != null ? addr.getHostAddress() : "unknown";
+    }
 
-        IpAttempt attempt = failedAttempts.get(clientIp);
+    /** Sends 429 and returns true when this IP is blocked. */
+    private boolean rejectIfBlocked(HttpExchange exchange) throws IOException {
+        IpAttempt attempt = failedAttempts.get(clientIp(exchange));
+        long now = System.currentTimeMillis();
         if (attempt != null && now < attempt.blockedUntil) {
             long remainingSec = (attempt.blockedUntil - now) / 1000;
             sendResponse(exchange, 429, "text/plain; charset=utf-8",
                     "429 Too Many Requests: IP blocked due to repeated unauthorized attempts. Retry in " + remainingSec + "s.");
-            return false;
-        }
-
-        if (isAuthorized(exchange)) {
-            failedAttempts.remove(clientIp);
             return true;
         }
-
-        IpAttempt att = failedAttempts.computeIfAbsent(clientIp, _ -> new IpAttempt());
-        synchronized (att) {
-            att.count++;
-            if (att.count >= 20) { // the 128-bit token cannot be guessed; this only stops floods
-                att.blockedUntil = now + 15 * 60 * 1000L;
-                plugin.getLogger().warning("IP " + clientIp + " временно заблокирован на 15 минут за попытки подбора токена Web UI.");
-            }
-        }
-
-        sendResponse(exchange, 401, "text/plain; charset=utf-8", "401 Unauthorized: Invalid or missing token.");
         return false;
     }
 
-    private boolean isAuthorized(HttpExchange exchange) {
-        String query = exchange.getRequestURI().getQuery();
-        if (query != null) {
-            for (String param : query.split("&")) {
-                String[] pair = param.split("=", 2);
-                if (pair.length == 2 && "token".equalsIgnoreCase(pair[0])) {
-                    if (constantTimeEquals(authToken, pair[1])) {
-                        return true;
-                    }
-                }
+    private void recordFailure(HttpExchange exchange) {
+        String ip = clientIp(exchange);
+        IpAttempt att = failedAttempts.computeIfAbsent(ip, _ -> new IpAttempt());
+        synchronized (att) {
+            att.count++;
+            if (att.count >= 20) { // tokens are 128-bit random and cannot be guessed; this only stops floods
+                att.blockedUntil = System.currentTimeMillis() + 15 * 60 * 1000L;
+                plugin.getLogger().warning("IP " + ip + " временно заблокирован на 15 минут за попытки подбора токена Web UI.");
             }
         }
+    }
 
-        String authHeader = exchange.getRequestHeaders().getFirst("X-Auth-Token");
-        if (constantTimeEquals(authToken, authHeader)) {
+    private boolean checkAuthAndRateLimit(HttpExchange exchange) throws IOException {
+        if (rejectIfBlocked(exchange)) {
+            return false;
+        }
+        if (hasValidSession(exchange)) {
+            failedAttempts.remove(clientIp(exchange));
             return true;
         }
+        recordFailure(exchange);
+        sendResponse(exchange, 401, "text/plain; charset=utf-8",
+                "401 Unauthorized: session missing or expired. Get a new link with /cclean web status.");
+        return false;
+    }
 
-        String cookie = exchange.getRequestHeaders().getFirst("Cookie");
-        if (cookie != null) {
-            for (String c : cookie.split(";")) {
+    /** Only the session cookie authorizes; link tokens are accepted solely by handleRoot, once. */
+    private boolean hasValidSession(HttpExchange exchange) {
+        List<String> cookies = exchange.getRequestHeaders().get("Cookie");
+        if (cookies == null) return false;
+        for (String header : cookies) {
+            for (String c : header.split(";")) {
                 String[] pair = c.trim().split("=", 2);
-                if (pair.length == 2 && "ccleaner_token".equals(pair[0])) {
-                    if (constantTimeEquals(authToken, pair[1])) {
-                        return true;
+                if (pair.length == 2 && SESSION_COOKIE.equals(pair[0])) {
+                    for (String id : sessions.keySet()) {
+                        if (constantTimeEquals(id, pair[1])) {
+                            return true;
+                        }
                     }
                 }
             }
         }
-
         return false;
     }
 
@@ -241,12 +297,37 @@ public class WebServerManager {
 
     private void handleRoot(HttpExchange exchange) throws IOException {
         updateActivity();
-        if (!checkAuthAndRateLimit(exchange)) {
+        if (!"/".equals(exchange.getRequestURI().getPath())) {
+            sendResponse(exchange, 404, "text/plain; charset=utf-8", "404 Not Found");
             return;
         }
 
-        if (exchange.getRequestURI().getQuery() != null && exchange.getRequestURI().getQuery().contains("token=")) {
-            exchange.getResponseHeaders().add("Set-Cookie", "ccleaner_token=" + authToken + "; Path=/; HttpOnly; SameSite=Lax");
+        String linkToken = getQueryParam(exchange.getRequestURI().getRawQuery(), "token");
+        if (linkToken != null) {
+            if (rejectIfBlocked(exchange)) {
+                return;
+            }
+            boolean redeemed = redeemLinkToken(linkToken);
+            if (!redeemed && !hasValidSession(exchange)) {
+                recordFailure(exchange);
+                sendResponse(exchange, 401, "text/plain; charset=utf-8",
+                        "401 Unauthorized: this link was already used or has expired (links work once, for 10 minutes). "
+                                + "Get a new one with /cclean web status.");
+                return;
+            }
+            if (redeemed) {
+                failedAttempts.remove(clientIp(exchange));
+                exchange.getResponseHeaders().add("Set-Cookie",
+                        SESSION_COOKIE + "=" + createSession() + "; Path=/; HttpOnly; SameSite=Lax");
+            }
+            // Drop the token from the address bar and history.
+            exchange.getResponseHeaders().set("Location", "/");
+            sendResponse(exchange, 303, "text/plain; charset=utf-8", "");
+            return;
+        }
+
+        if (!checkAuthAndRateLimit(exchange)) {
+            return;
         }
 
         try (InputStream is = plugin.getResource("web/index.html")) {
@@ -278,7 +359,8 @@ public class WebServerManager {
         exchange.getResponseHeaders().set("Content-Type", "text/event-stream; charset=utf-8");
         exchange.getResponseHeaders().set("Cache-Control", "no-cache, no-transform");
         exchange.getResponseHeaders().set("Connection", "keep-alive");
-        exchange.getResponseHeaders().set("Access-Control-Allow-Origin", "*");
+        addSecurityHeaders(exchange);
+        exchange.getResponseHeaders().set("Cache-Control", "no-store, no-transform");
         exchange.sendResponseHeaders(200, 0);
 
         OutputStream os = exchange.getResponseBody();
@@ -714,7 +796,7 @@ public class WebServerManager {
 
     private void sendResponse(HttpExchange exchange, int status, String contentType, byte[] bytes) throws IOException {
         exchange.getResponseHeaders().set("Content-Type", contentType);
-        exchange.getResponseHeaders().set("Access-Control-Allow-Origin", "*");
+        addSecurityHeaders(exchange);
 
         String acceptEncoding = exchange.getRequestHeaders().getFirst("Accept-Encoding");
         byte[] body = bytes;
@@ -728,10 +810,25 @@ public class WebServerManager {
             exchange.getResponseHeaders().set("Vary", "Accept-Encoding");
         }
 
-        exchange.sendResponseHeaders(status, body.length);
+        exchange.sendResponseHeaders(status, body.length == 0 ? -1 : body.length);
         try (OutputStream os = exchange.getResponseBody()) {
             os.write(body);
         }
+    }
+
+    /**
+     * No cross-origin access (no CORS header at all), no caching of player data, no framing, and no Referer that
+     * could carry the page address elsewhere.
+     */
+    private static void addSecurityHeaders(HttpExchange exchange) {
+        var h = exchange.getResponseHeaders();
+        h.set("Cache-Control", "no-store");
+        h.set("Referrer-Policy", "no-referrer");
+        h.set("X-Content-Type-Options", "nosniff");
+        h.set("X-Frame-Options", "DENY");
+        h.set("Content-Security-Policy", "default-src 'self'; script-src 'self' 'unsafe-inline'; "
+                + "style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; "
+                + "frame-ancestors 'none'; base-uri 'none'; form-action 'none'");
     }
 
     private String getQueryParam(String query, String name) {

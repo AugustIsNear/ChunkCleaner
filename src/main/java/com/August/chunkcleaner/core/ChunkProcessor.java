@@ -432,7 +432,9 @@ public class ChunkProcessor {
 
         if (webServerManager != null && config.isWebAutoStart() && !webServerManager.isRunning()) {
             webServerManager.start(config.getWebPort());
-            sendFeedback(sender, "§aВеб-интерфейс запущен: §e" + webServerManager.getWebUrl());
+            // The link opens the live player map: show it only to whoever asked, never copy it to the console log.
+            (sender != null ? sender : Bukkit.getConsoleSender())
+                    .sendMessage("§aВеб-интерфейс запущен: §e" + webServerManager.getWebUrl());
         }
 
         if (webServerManager != null && webServerManager.isRunning()) {

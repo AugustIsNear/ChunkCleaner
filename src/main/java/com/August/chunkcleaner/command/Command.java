@@ -340,9 +340,7 @@ public record Command(ChunkCleanerPlugin plugin, ChunkProcessor processor,
             switch (args[1].toLowerCase()) {
                 case "start" -> {
                     if (webServerManager.isRunning()) {
-                        sender.sendMessage(LanguageUtil.msg(config,
-                                "§eВеб-интерфейс уже запущен: §a" + webServerManager.getWebUrl(),
-                                "§eWeb interface is already running: §a" + webServerManager.getWebUrl()));
+                        sendWebLink(sender, "§eВеб-интерфейс уже запущен: §a", "§eWeb interface is already running: §a");
                         return;
                     }
                     int port = config.getWebPort();
@@ -355,9 +353,7 @@ public record Command(ChunkCleanerPlugin plugin, ChunkProcessor processor,
                         sender.sendMessage(LanguageUtil.msg(config,
                                 "§aВеб-интерфейс запущен на порту §e" + webServerManager.getBoundPort() + "§a!",
                                 "§aWeb interface started on port §e" + webServerManager.getBoundPort() + "§a!"));
-                        sender.sendMessage(LanguageUtil.msg(config,
-                                "§6Ссылка для просмотра: §e" + webServerManager.getWebUrl(),
-                                "§6Viewer URL: §e" + webServerManager.getWebUrl()));
+                        sendWebLink(sender, "§6Ссылка для просмотра: §e", "§6Viewer URL: §e");
                     } else {
                         sender.sendMessage(LanguageUtil.msg(config,
                                 "§cНе удалось запустить веб-интерфейс. Проверьте консоль.",
@@ -378,9 +374,7 @@ public record Command(ChunkCleanerPlugin plugin, ChunkProcessor processor,
                 }
                 case "status" -> {
                     if (webServerManager.isRunning()) {
-                        sender.sendMessage(LanguageUtil.msg(config,
-                                "§aВеб-интерфейс активен: §e" + webServerManager.getWebUrl(),
-                                "§aWeb interface is active: §e" + webServerManager.getWebUrl()));
+                        sendWebLink(sender, "§aВеб-интерфейс активен: §e", "§aWeb interface is active: §e");
                     } else {
                         sender.sendMessage(LanguageUtil.msg(config,
                                 "§7Веб-интерфейс выключен. Запустите: §e/cclean web start",
@@ -476,9 +470,7 @@ public record Command(ChunkCleanerPlugin plugin, ChunkProcessor processor,
             }
         } else {
             if (webServerManager.isRunning()) {
-                sender.sendMessage(LanguageUtil.msg(config,
-                        "§aВеб-интерфейс активен: §e" + webServerManager.getWebUrl(),
-                        "§aWeb interface is active: §e" + webServerManager.getWebUrl()));
+                sendWebLink(sender, "§aВеб-интерфейс активен: §e", "§aWeb interface is active: §e");
             } else {
                 sender.sendMessage(LanguageUtil.msg(config,
                         "§eИспользование: §f/cclean web <start|stop|status|port|host|timeout|autostart> [значение]",
@@ -607,5 +599,17 @@ public record Command(ChunkCleanerPlugin plugin, ChunkProcessor processor,
         }
         Collections.sort(completions);
         return completions;
+    }
+
+    /**
+     * Each call makes a new one-time link (usable once, for 10 minutes). It goes only to the sender, so it is
+     * written to the server log only when the console itself asked, and is dead by the time anyone reads the log.
+     */
+    private void sendWebLink(CommandSender sender, String ruPrefix, String enPrefix) {
+        String url = webServerManager.getWebUrl();
+        sender.sendMessage(LanguageUtil.msg(config, ruPrefix + url, enPrefix + url));
+        sender.sendMessage(LanguageUtil.msg(config,
+                "§7Ссылка одноразовая и действует 10 минут. Не пересылайте её: карта показывает, где находятся игроки.",
+                "§7The link works once and expires in 10 minutes. Don't share it: the map shows where players are."));
     }
 }

@@ -54,7 +54,10 @@ web:
   # Порт веб-сервера / Web server port
   port: 8765
   # "127.0.0.1" - сокет открыт ТОЛЬКО локально / socket only listens on localhost
-  # "0.0.0.0"   - защищен 32-значным токеном с защитой от перебора и баном по IP / protected by 32-char crypto token and anti-brute-force IP ban
+  # "0.0.0.0"   - доступ по одноразовой ссылке (10 минут) и сессии, но трафик идёт по HTTP без шифрования: в сети видны позиции игроков.
+  #               Лучше 127.0.0.1 и SSH-туннель или HTTPS-прокси.
+  #               Access by one-time link (10 minutes) and session, but traffic is unencrypted HTTP: player positions are
+  #               visible on the network. Prefer 127.0.0.1 with an SSH tunnel, or an HTTPS reverse proxy.
   host: "127.0.0.1"
   # Автоматическое отключение при отсутствии открытых вкладок (в минутах, 0 = не отключать)
   # Auto-shutdown web server when no browser tabs are active (in minutes, 0 = disable)
