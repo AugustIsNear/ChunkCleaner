@@ -59,9 +59,8 @@ web:
   #               Access by one-time link (10 minutes) and session, but traffic is unencrypted HTTP: player positions are
   #               visible on the network. Prefer 127.0.0.1 with an SSH tunnel, or an HTTPS reverse proxy.
   host: "127.0.0.1"
-  # Автоматическое отключение при отсутствии открытых вкладок (в минутах, 0 = не отключать)
-  # Auto-shutdown web server when no browser tabs are active (in minutes, 0 = disable)
-  idle_timeout_minutes: 15
+  # Веб-сервер работает, пока его не выключат (/cclean web stop или кнопка «Выкл Веб»).
+  # The web server keeps running until you turn it off (/cclean web stop or the "Выкл Веб" button).
   # Автоматически запускать веб-интерфейс при /cclean scan
   # Automatically launch web server when /cclean scan
   auto_start_on_scan: false

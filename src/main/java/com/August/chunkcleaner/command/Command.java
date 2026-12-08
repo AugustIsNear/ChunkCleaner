@@ -419,31 +419,6 @@ public record Command(ChunkCleanerPlugin plugin, ChunkProcessor processor,
                                 "§eUsage: §f/cclean web host <host> §7(current: §a" + config.getWebHost() + "§7)"));
                     }
                 }
-                case "timeout" -> {
-                    if (args.length >= 3) {
-                        try {
-                            int min = Integer.parseInt(args[2]);
-                            if (min < 0) {
-                                sender.sendMessage(LanguageUtil.msg(config,
-                                        "§cТаймаут не может быть отрицательным!",
-                                        "§cTimeout cannot be negative!"));
-                                return;
-                            }
-                            config.setWebIdleTimeoutMinutes(min);
-                            sender.sendMessage(LanguageUtil.msg(config,
-                                    "§aТаймаут автоотключения веб-сервера установлен: §e" + min + " мин.",
-                                    "§aWeb server idle timeout set to: §e" + min + " min."));
-                        } catch (NumberFormatException e) {
-                            sender.sendMessage(LanguageUtil.msg(config,
-                                    "§cУкажите целое число минут!",
-                                    "§cPlease specify integer minutes!"));
-                        }
-                    } else {
-                        sender.sendMessage(LanguageUtil.msg(config,
-                                "§eИспользование: §f/cclean web timeout <минуты> §7(текущий: §a" + config.getWebIdleTimeoutMinutes() + "§7)",
-                                "§eUsage: §f/cclean web timeout <minutes> §7(current: §a" + config.getWebIdleTimeoutMinutes() + "§7)"));
-                    }
-                }
                 case "autostart" -> {
                     if (args.length >= 3) {
                         String val = args[2].trim().toLowerCase();
@@ -465,16 +440,16 @@ public record Command(ChunkCleanerPlugin plugin, ChunkProcessor processor,
                     }
                 }
                 default -> sender.sendMessage(LanguageUtil.msg(config,
-                        "§eИспользование: §f/cclean web <start|stop|status|port|host|timeout|autostart> [значение]",
-                        "§eUsage: §f/cclean web <start|stop|status|port|host|timeout|autostart> [value]"));
+                        "§eИспользование: §f/cclean web <start|stop|status|port|host|autostart> [значение]",
+                        "§eUsage: §f/cclean web <start|stop|status|port|host|autostart> [value]"));
             }
         } else {
             if (webServerManager.isRunning()) {
                 sendWebLink(sender, "§aВеб-интерфейс активен: §e", "§aWeb interface is active: §e");
             } else {
                 sender.sendMessage(LanguageUtil.msg(config,
-                        "§eИспользование: §f/cclean web <start|stop|status|port|host|timeout|autostart> [значение]",
-                        "§eUsage: §f/cclean web <start|stop|status|port|host|timeout|autostart> [value]"));
+                        "§eИспользование: §f/cclean web <start|stop|status|port|host|autostart> [значение]",
+                        "§eUsage: §f/cclean web <start|stop|status|port|host|autostart> [value]"));
             }
         }
     }
@@ -500,8 +475,8 @@ public record Command(ChunkCleanerPlugin plugin, ChunkProcessor processor,
                 "§e/cclean settings <time|mode|delay|feedback|language> §7- Настройки плагина",
                 "§e/cclean settings <time|mode|delay|feedback|language> §7- Plugin settings"));
         sender.sendMessage(LanguageUtil.msg(config,
-                "§e/cclean web <start|stop|status|port|host|timeout|autostart> §7- Управление веб-картой",
-                "§e/cclean web <start|stop|status|port|host|timeout|autostart> §7- Web map server management"));
+                "§e/cclean web <start|stop|status|port|host|autostart> §7- Управление веб-картой",
+                "§e/cclean web <start|stop|status|port|host|autostart> §7- Web map server management"));
         sender.sendMessage(LanguageUtil.msg(config,
                 "§e/cclean reload §7- Перезагрузка конфигурации",
                 "§e/cclean reload §7- Reload configuration"));
@@ -529,7 +504,7 @@ public record Command(ChunkCleanerPlugin plugin, ChunkProcessor processor,
                 case "deletion" -> StringUtil.copyPartialMatches(args[1],
                         Arrays.asList("preview", "delete"), completions);
                 case "web" -> StringUtil.copyPartialMatches(args[1],
-                        Arrays.asList("start", "stop", "status", "port", "host", "timeout", "autostart"),
+                        Arrays.asList("start", "stop", "status", "port", "host", "autostart"),
                         completions);
                 case "feedback" -> StringUtil.copyPartialMatches(args[1],
                         Arrays.asList("true", "false", "5", "10", "20", "30", "60"),
@@ -565,9 +540,6 @@ public record Command(ChunkCleanerPlugin plugin, ChunkProcessor processor,
                                 completions);
                         case "host" -> StringUtil.copyPartialMatches(args[2],
                                 Arrays.asList("127.0.0.1", "0.0.0.0"),
-                                completions);
-                        case "timeout" -> StringUtil.copyPartialMatches(args[2],
-                                Arrays.asList("0", "5", "10", "15", "30", "60"),
                                 completions);
                         case "autostart" -> StringUtil.copyPartialMatches(args[2],
                                 Arrays.asList("true", "false"),

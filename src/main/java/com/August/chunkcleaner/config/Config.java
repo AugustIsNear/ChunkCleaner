@@ -101,15 +101,6 @@ public record Config(ChunkCleanerPlugin plugin) {
         plugin.saveConfig();
     }
 
-    public int getWebIdleTimeoutMinutes() {
-        return plugin.getConfig().getInt("web.idle_timeout_minutes", 15);
-    }
-
-    public void setWebIdleTimeoutMinutes(int minutes) {
-        plugin.getConfig().set("web.idle_timeout_minutes", Math.max(0, minutes));
-        plugin.saveConfig();
-    }
-
     public boolean isWebAutoStart() {
         return plugin.getConfig().getBoolean("web.auto_start_on_scan", false);
     }

@@ -51,7 +51,6 @@ public class WebServerManager {
     private final Map<String, Long> linkTokens = new ConcurrentHashMap<>();
     private final Map<String, Long> sessions = new ConcurrentHashMap<>();
 
-    private volatile long lastActivityTime = System.currentTimeMillis();
     private final List<OutputStream> sseClients = new CopyOnWriteArrayList<>();
 
     private final Map<String, ConcurrentHashMap<Long, RegionChunkData>> pendingRegionBatches = new ConcurrentHashMap<>();
@@ -112,7 +111,6 @@ public class WebServerManager {
 
             this.server.start();
             this.isRunning.set(true);
-            this.lastActivityTime = System.currentTimeMillis();
             this.lastHeartbeatMs = System.currentTimeMillis();
 
             startSchedulerTasks();
@@ -296,7 +294,6 @@ public class WebServerManager {
     }
 
     private void handleRoot(HttpExchange exchange) throws IOException {
-        updateActivity();
         if (!"/".equals(exchange.getRequestURI().getPath())) {
             sendResponse(exchange, 404, "text/plain; charset=utf-8", "404 Not Found");
             return;
@@ -341,7 +338,6 @@ public class WebServerManager {
     }
 
     private void handleStatus(HttpExchange exchange) throws IOException {
-        updateActivity();
         if (!checkAuthAndRateLimit(exchange)) {
             return;
         }
@@ -351,7 +347,6 @@ public class WebServerManager {
     }
 
     private void handleStream(HttpExchange exchange) throws IOException {
-        updateActivity();
         if (!checkAuthAndRateLimit(exchange)) {
             return;
         }
@@ -369,7 +364,6 @@ public class WebServerManager {
     }
 
     private void handleRegions(HttpExchange exchange) throws IOException {
-        updateActivity();
         if (!checkAuthAndRateLimit(exchange)) {
             return;
         }
@@ -403,7 +397,6 @@ public class WebServerManager {
     }
 
     private void handleRegionsBatch(HttpExchange exchange) throws IOException {
-        updateActivity();
         if (!checkAuthAndRateLimit(exchange)) {
             return;
         }
@@ -440,7 +433,6 @@ public class WebServerManager {
     }
 
     private void handleRegionData(HttpExchange exchange) throws IOException {
-        updateActivity();
         if (!checkAuthAndRateLimit(exchange)) {
             return;
         }
@@ -475,7 +467,6 @@ public class WebServerManager {
     }
 
     private void handleAction(HttpExchange exchange) throws IOException {
-        updateActivity();
         if (!checkAuthAndRateLimit(exchange)) {
             return;
         }
@@ -541,10 +532,6 @@ public class WebServerManager {
         }
     }
 
-    private void updateActivity() {
-        this.lastActivityTime = System.currentTimeMillis();
-    }
-
     private void startSchedulerTasks() {
         schedulerExecutor = Executors.newSingleThreadScheduledExecutor(r -> {
             Thread t = new Thread(r, "ChunkCleaner-WebScheduler");
@@ -575,15 +562,6 @@ public class WebServerManager {
                         os.flush();
                     } catch (Exception e) {
                         sseClients.remove(os);
-                    }
-                }
-
-                int timeoutMin = config.getWebIdleTimeoutMinutes();
-                if (timeoutMin > 0 && sseClients.isEmpty()) {
-                    long idleMs = now - lastActivityTime;
-                    if (idleMs > timeoutMin * 60L * 1000L) {
-                        plugin.getLogger().info("Веб-интерфейс автоматически отключен из-за неактивности (" + timeoutMin + " мин).");
-                        stop();
                     }
                 }
             }
