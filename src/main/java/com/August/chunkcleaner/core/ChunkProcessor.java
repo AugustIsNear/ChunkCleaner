@@ -70,6 +70,9 @@ public class ChunkProcessor {
     private volatile int currentPass = 0;
     private volatile long nextPassAtMs = 0;
 
+    /** Chunk loads/unloads during a run: a chunk used after it was checked is never deleted. */
+    private final ChunkActivity activity = new ChunkActivity();
+
     private record RegionTask(World world, ServerLevel serverLevel, RegionFileStorage storage,
                               File file, int regX, int regZ) {}
 
@@ -282,6 +285,11 @@ public class ChunkProcessor {
         return currentPhase;
     }
 
+    /** Called from chunk load/unload events (on the chunk's region thread). Cheap when no cleanup runs. */
+    public void noteChunkActivity(String world, int chunkX, int chunkZ) {
+        activity.note(world, chunkX, chunkZ);
+    }
+
     public int getCurrentTotalFiles() { return currentTotalFiles; }
     public long getCurrentCycleFiles() { return currentCycleFiles.get(); }
     public long getCurrentCycleCandidates() { return currentCycleCandidates.get(); }
@@ -453,6 +461,7 @@ public class ChunkProcessor {
         if (tracker != null) {
             tracker.clear();
         }
+        activity.start();
 
         if (webServerManager != null && config.isWebAutoStart() && !webServerManager.isRunning()) {
             webServerManager.start(config.getWebPort());
@@ -486,10 +495,12 @@ public class ChunkProcessor {
                 AtomicLong existingChunksTotal = new AtomicLong(0);
                 runParallelScanBatch(pool, tasks, task -> {
                     byte[] states = new byte[1024];
+                    long fileStamp = activity.stamp();
                     int found = ChunkFormatHandler.scanChunkExistence(task.file(), states);
                     if (found > 0) {
                         existingChunksTotal.addAndGet(found);
                     }
+                    keepLiveStates(task.world().getName(), task.regX(), task.regZ(), states, fileStamp);
                     recordAndQueueWeb(task.world().getName(), task.regX(), task.regZ(), states);
                     currentCycleFiles.incrementAndGet();
                 }, true);
@@ -532,10 +543,12 @@ public class ChunkProcessor {
                         syncLoadedBufferedLinearIfNeeded(task.storage(), task.regX(), task.regZ());
                     }
                     byte[] chunkStates = new byte[1024];
+                    long fileStamp = activity.stamp();
                     List<Vector> badChunks = ChunkFormatHandler.processAnyRegionFile(task.file(), config, true, chunkStates);
                     if (!badChunks.isEmpty()) {
                         currentCycleCandidates.addAndGet(badChunks.size());
                     }
+                    keepLiveStates(task.world().getName(), task.regX(), task.regZ(), chunkStates, fileStamp);
                     recordAndQueueWeb(task.world().getName(), task.regX(), task.regZ(), chunkStates);
                     currentCycleFiles.incrementAndGet();
                 }, false);
@@ -556,6 +569,7 @@ public class ChunkProcessor {
                         "Critical error during scan: " + e.getMessage()), e);
             } finally {
                 pool.shutdownNow();
+                activity.stop();
                 recordRun(quickOnly || "QUICK_MAP".equals(currentPhase) ? "MAP" : "SCAN", runStartedMs, totalTasks, completed);
                 plugin.saveMap();
                 currentPhase = "IDLE";
@@ -635,6 +649,25 @@ public class ChunkProcessor {
         }
     }
 
+    /**
+     * Chunks loaded or unloaded after {@code sinceStamp} (when the region file was read) already got their current
+     * state on the map from the chunk event: keep that instead of the older file data. Cleanup results
+     * (deleted, would delete, skipped) are kept as they are.
+     */
+    private void keepLiveStates(String worldName, int regX, int regZ, byte[] chunkStates, long sinceStamp) {
+        if (tracker == null || !activity.anyIn(worldName)) return;
+        RegionChunkData current = tracker.getRegion(worldName, regX, regZ);
+        if (current == null) return;
+        for (int i = 0; i < 1024; i++) {
+            byte s = chunkStates[i];
+            if (s == ChunkState.DELETED || s == ChunkState.WOULD_DELETE || s == ChunkState.SKIPPED) continue;
+            if (activity.touchedSince(worldName, (regX << 5) + (i & 31), (regZ << 5) + (i >> 5), sinceStamp)) {
+                byte live = current.getState(i);
+                if (live == ChunkState.KEPT || live == ChunkState.CANDIDATE) chunkStates[i] = live;
+            }
+        }
+    }
+
     private void recordAndQueueWeb(String worldName, int regX, int regZ, byte[] chunkStates) {
         RegionChunkData regionData = null;
         if (tracker != null) {
@@ -690,6 +723,7 @@ public class ChunkProcessor {
             webServerManager.broadcastStatus();
         }
 
+        activity.start();
         Bukkit.getAsyncScheduler().runNow(plugin, _ -> {
             int pass = 0;
             try {
@@ -698,6 +732,7 @@ public class ChunkProcessor {
                     if (pass > 1) resetCycleCounters();
                     currentPass = pass;
                     nextPassAtMs = 0;
+                    activity.newPass();
                     long passStartedMs = System.currentTimeMillis();
                     int total = runCleanupPass(sender, preview, pass);
                     boolean passCompleted = isRunning.get();
@@ -720,6 +755,7 @@ public class ChunkProcessor {
                         "Критическая ошибка при обработке: " + e.getMessage(),
                         "Critical error during processing: " + e.getMessage()), e);
             } finally {
+                activity.stop();
                 currentPhase = "IDLE";
                 nextPassAtMs = 0;
                 isRunning.set(false);
@@ -832,10 +868,12 @@ public class ChunkProcessor {
         }
 
         byte[] chunkStates = new byte[1024];
+        long fileStamp = activity.stamp();
         ChunkFormatHandler.ScanResult scan = ChunkFormatHandler.scanRegionFile(file, minInhabited, chunkStates);
         List<Vector> candidates = scan.candidates();
         currentCycleCandidates.addAndGet(candidates.size());
         if (candidates.isEmpty() || task.serverLevel() == null) {
+            keepLiveStates(task.world().getName(), task.regX(), task.regZ(), chunkStates, fileStamp);
             recordAndQueueWeb(task.world().getName(), task.regX(), task.regZ(), chunkStates);
             return;
         }
@@ -847,6 +885,8 @@ public class ChunkProcessor {
         List<long[]> confirmed = new ArrayList<>();
         for (int start = 0; start < candidates.size() && isRunning.get(); start += REVALIDATE_WINDOW) {
             List<Vector> window = candidates.subList(start, Math.min(candidates.size(), start + REVALIDATE_WINDOW));
+            // any load/unload after this stamp means the re-read below may already be out of date
+            long readStamp = activity.stamp();
             List<CompletableFuture<Long>> futures = new ArrayList<>(window.size());
             for (Vector v : window) {
                 futures.add(readCurrentInhabitedTime(level,
@@ -867,7 +907,7 @@ public class ChunkProcessor {
                 if (current == null) {
                     chunkStates[localIndex] = ChunkState.EMPTY; // already gone
                 } else if (current <= minInhabited) {
-                    confirmed.add(new long[]{(task.regX() << 5) + v.getBlockX(), (task.regZ() << 5) + v.getBlockZ(), localIndex});
+                    confirmed.add(new long[]{(task.regX() << 5) + v.getBlockX(), (task.regZ() << 5) + v.getBlockZ(), localIndex, readStamp});
                 } else {
                     chunkStates[localIndex] = ChunkState.KEPT; // visited since the scan
                     currentCycleSkipped.incrementAndGet();
@@ -876,6 +916,7 @@ public class ChunkProcessor {
             }
         }
         if (!isRunning.get() || confirmed.isEmpty()) {
+            keepLiveStates(world.getName(), task.regX(), task.regZ(), chunkStates, fileStamp);
             recordAndQueueWeb(world.getName(), task.regX(), task.regZ(), chunkStates);
             return;
         }
@@ -890,10 +931,19 @@ public class ChunkProcessor {
             int x = (int) c[0];
             int z = (int) c[1];
             int localIndex = (int) c[2];
+            long readStamp = c[3];
             Bukkit.getRegionScheduler().execute(plugin, world, x, z, () -> {
                 try {
                     Safety safety = isRunning.get() ? checkChunkSafeToDelete(world, level, x, z) : Safety.IN_USE;
-                    if (safety == Safety.SAFE) {
+                    // Last check, on the chunk's own thread right before deleting: if the chunk was loaded or
+                    // unloaded since its data was re-read, that data may be stale (a player may have been there
+                    // and left). Skip it; the next pass looks at it again with fresh data.
+                    boolean changed = safety == Safety.SAFE && activity.touchedSince(world.getName(), x, z, readStamp);
+                    if (changed) {
+                        chunkStates[localIndex] = ChunkState.SKIPPED;
+                        currentCycleSkipped.incrementAndGet();
+                        skipChanged.incrementAndGet();
+                    } else if (safety == Safety.SAFE) {
                         if (preview) {
                             chunkStates[localIndex] = ChunkState.WOULD_DELETE;
                         } else {
@@ -919,6 +969,7 @@ public class ChunkProcessor {
             plugin.getLogger().warning("Timed out waiting for region threads while cleaning " + file.getName());
         }
         currentCycleDeleted.addAndGet(deleted.size());
+        keepLiveStates(world.getName(), task.regX(), task.regZ(), chunkStates, fileStamp);
         recordAndQueueWeb(world.getName(), task.regX(), task.regZ(), chunkStates);
 
         // 3. B_Linear: make Lophine compact the master file so the freed space is returned to the disk

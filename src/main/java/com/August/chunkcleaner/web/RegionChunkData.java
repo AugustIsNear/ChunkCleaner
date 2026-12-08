@@ -43,6 +43,38 @@ public class RegionChunkData {
         };
     }
 
+    /**
+     * Sets one chunk's state (index = localZ * 32 + localX) and returns the count deltas like {@link #setAll}.
+     */
+    public synchronized int[] setState(int index, byte state) {
+        int[] delta = new int[4];
+        if (index < 0 || index >= 1024) return delta;
+        byte old = states[index];
+        if (old == state) return delta;
+        states[index] = state;
+        adjust(delta, old, -1);
+        adjust(delta, state, 1);
+        keptCount += delta[0];
+        candidateCount += delta[1];
+        deletedCount += delta[2];
+        existingCount += delta[3];
+        return delta;
+    }
+
+    public synchronized byte getState(int index) {
+        return states[index];
+    }
+
+    private static void adjust(int[] delta, byte state, int by) {
+        switch (state) {
+            case ChunkState.KEPT -> delta[0] += by;
+            case ChunkState.CANDIDATE -> delta[1] += by;
+            case ChunkState.DELETED, ChunkState.WOULD_DELETE -> delta[2] += by;
+            case ChunkState.EXISTING -> delta[3] += by;
+            default -> { }
+        }
+    }
+
     private void recalculateCounts() {
         int kept = 0;
         int cand = 0;

@@ -2,6 +2,7 @@ package com.August.chunkcleaner.web;
 
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 
 public class ChunkMapTracker {
@@ -35,6 +36,41 @@ public class ChunkMapTracker {
         if (delta[2] != 0) globalDeleted.addAndGet(delta[2]);
         if (delta[3] != 0) globalExisting.addAndGet(delta[3]);
         return data;
+    }
+
+    /** Set by live chunk updates; the plugin saves the map when it is set. */
+    private final AtomicBoolean dirty = new AtomicBoolean(false);
+
+    /**
+     * Live update of one chunk (from a chunk load or unload). Only for worlds the map already has: before any scan
+     * the map is empty on purpose, and a few live chunks would look like a whole world with nothing in it.
+     * Returns the region that changed, or null when nothing changed.
+     */
+    public RegionChunkData updateChunk(String worldName, int chunkX, int chunkZ, byte state) {
+        Map<Long, RegionChunkData> regionMap = worlds.get(worldName);
+        if (regionMap == null) return null;
+        int regX = chunkX >> 5;
+        int regZ = chunkZ >> 5;
+        RegionChunkData data = regionMap.computeIfAbsent(packRegion(regX, regZ), _ -> new RegionChunkData(regX, regZ));
+        int[] delta = data.setState(((chunkZ & 31) << 5) | (chunkX & 31), state);
+        if (delta[0] == 0 && delta[1] == 0 && delta[2] == 0 && delta[3] == 0) {
+            return null;
+        }
+        if (delta[0] != 0) globalKept.addAndGet(delta[0]);
+        if (delta[1] != 0) globalCandidates.addAndGet(delta[1]);
+        if (delta[2] != 0) globalDeleted.addAndGet(delta[2]);
+        if (delta[3] != 0) globalExisting.addAndGet(delta[3]);
+        dirty.set(true);
+        return data;
+    }
+
+    public boolean hasWorld(String worldName) {
+        return worlds.containsKey(worldName);
+    }
+
+    /** Returns whether live updates happened since the last call, and resets the flag. */
+    public boolean takeDirty() {
+        return dirty.getAndSet(false);
     }
 
     public void clear() {

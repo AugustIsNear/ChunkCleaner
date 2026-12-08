@@ -2,6 +2,7 @@ package com.August.chunkcleaner;
 
 import com.August.chunkcleaner.command.Command;
 import com.August.chunkcleaner.config.Config;
+import com.August.chunkcleaner.core.ChunkActivityListener;
 import com.August.chunkcleaner.core.ChunkProcessor;
 import com.August.chunkcleaner.util.LanguageUtil;
 import com.August.chunkcleaner.web.ChunkMapTracker;
@@ -14,10 +15,12 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Instant;
+import java.util.concurrent.TimeUnit;
 
 public class ChunkCleanerPlugin extends JavaPlugin {
 
     private static final String MAP_FILE = "map.dat";
+    private static final long MAP_SAVE_MINUTES = 5;
 
     private Config filterConfig;
     private ChunkMapTracker tracker;
@@ -56,6 +59,16 @@ public class ChunkCleanerPlugin extends JavaPlugin {
         }
 
         loadSavedMap();
+
+        // keep the map current between scans and let the cleanup skip chunks used after they were checked
+        getServer().getPluginManager().registerEvents(
+                new ChunkActivityListener(processor, tracker, webServerManager, filterConfig), this);
+        // live updates change the map without a scan: save them every few minutes (runs save on their own)
+        getServer().getAsyncScheduler().runAtFixedRate(this, _ -> {
+            if (processor != null && !processor.isRunning() && tracker != null && tracker.takeDirty()) {
+                saveMap();
+            }
+        }, MAP_SAVE_MINUTES, MAP_SAVE_MINUTES, TimeUnit.MINUTES);
 
         Command commandHandler = new Command(this, processor, filterConfig, webServerManager);
         PluginCommand cmd = getCommand("chunkcleaner");
@@ -102,6 +115,7 @@ public class ChunkCleanerPlugin extends JavaPlugin {
     /** Writes the web map to disk. Safe to call from any thread; does nothing when persistence is off. */
     public void saveMap() {
         if (filterConfig == null || !filterConfig.isPersistMap() || tracker == null) return;
+        tracker.takeDirty(); // this save includes every live update made so far
         try {
             MapStore.save(tracker, mapFile(), System.currentTimeMillis());
         } catch (IOException e) {
