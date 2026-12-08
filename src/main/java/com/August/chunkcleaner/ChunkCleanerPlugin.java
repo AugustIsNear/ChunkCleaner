@@ -36,8 +36,10 @@ public class ChunkCleanerPlugin extends JavaPlugin {
 
         if ("STARTUP".equalsIgnoreCase(filterConfig.getMode())) {
             this.processor.runTaskSyncForOnLoad();
-            // the region files just changed: a map saved before this cleanup would show deleted chunks
-            deleteSavedMap();
+            if (!filterConfig.isPreview()) {
+                // the region files just changed: a map saved before this cleanup would show deleted chunks
+                deleteSavedMap();
+            }
         }
     }
 
