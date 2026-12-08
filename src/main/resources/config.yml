@@ -65,4 +65,6 @@ web:
   # Автоматически запускать веб-интерфейс при /cclean scan
   # Automatically launch web server when /cclean scan
   auto_start_on_scan: false
-
+  # Сохранять карту (результаты сканирования) в plugins/ChunkCleaner/map.dat и восстанавливать после перезапуска.
+  # Save the map (scan results) to plugins/ChunkCleaner/map.dat and restore it after a restart.
+  persist_map: true

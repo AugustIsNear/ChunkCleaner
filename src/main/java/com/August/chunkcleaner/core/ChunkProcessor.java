@@ -6,6 +6,7 @@ import com.August.chunkcleaner.util.LanguageUtil;
 import com.August.chunkcleaner.web.ChunkMapTracker;
 import com.August.chunkcleaner.web.ChunkState;
 import com.August.chunkcleaner.web.RegionChunkData;
+import com.August.chunkcleaner.web.RunSummary;
 import com.August.chunkcleaner.web.WebServerManager;
 import ca.spottedleaf.concurrentutil.util.Priority;
 import ca.spottedleaf.moonrise.patches.chunk_system.io.MoonriseRegionFileIO;
@@ -63,6 +64,11 @@ public class ChunkProcessor {
     private volatile long startTimeMs = 0;
     private volatile boolean isDryRunCurrent = false;
     private volatile String currentPhase = "IDLE";
+    /** Region files in the current phase (0 while they are being listed). */
+    private volatile int currentTotalFiles = 0;
+    /** Preview repeat: pass number and when the next pass starts (0 while a pass runs). */
+    private volatile int currentPass = 0;
+    private volatile long nextPassAtMs = 0;
 
     private record RegionTask(World world, ServerLevel serverLevel, RegionFileStorage storage,
                               File file, int regX, int regZ) {}
@@ -276,6 +282,20 @@ public class ChunkProcessor {
         return currentPhase;
     }
 
+    public int getCurrentTotalFiles() { return currentTotalFiles; }
+    public long getCurrentCycleFiles() { return currentCycleFiles.get(); }
+    public long getCurrentCycleCandidates() { return currentCycleCandidates.get(); }
+    public long getCurrentCycleSkipped() { return currentCycleSkipped.get(); }
+    public long getPhaseStartedMs() { return startTimeMs; }
+    public int getCurrentPass() { return currentPass; }
+    public long getNextPassAtMs() { return nextPassAtMs; }
+
+    private void recordRun(String kind, long startedAt, long totalFiles, boolean completed) {
+        if (tracker == null) return;
+        tracker.setLastRun(new RunSummary(kind, startedAt, System.currentTimeMillis(), currentCycleFiles.get(),
+                totalFiles, currentCycleCandidates.get(), currentCycleDeleted.get(), currentCycleSkipped.get(), completed));
+    }
+
     public void startProcessing(CommandSender sender) {
         boolean preview = config.isPreview();
         if (!preview && "STARTUP".equalsIgnoreCase(config.getMode())) {
@@ -425,6 +445,10 @@ public class ChunkProcessor {
         this.currentCycleDeleted.set(0);
         this.currentCycleSkipped.set(0);
         this.startTimeMs = System.currentTimeMillis();
+        this.currentTotalFiles = 0;
+        this.currentPass = 0;
+        this.nextPassAtMs = 0;
+        final long runStartedMs = this.startTimeMs;
 
         if (tracker != null) {
             tracker.clear();
@@ -450,9 +474,12 @@ public class ChunkProcessor {
                 return t;
             });
 
+            int totalTasks = 0;
+            boolean completed = false;
             try {
                 List<RegionTask> tasks = collectRuntimeRegionTasks();
-                int totalTasks = tasks.size();
+                totalTasks = tasks.size();
+                currentTotalFiles = totalTasks;
 
                 // Phase 1: Fast existence pass (reads MCA headers / BLinear section sizes without NBT parsing)
                 long quickStartMs = System.currentTimeMillis();
@@ -486,6 +513,7 @@ public class ChunkProcessor {
                         quickElapsedSec, totalTasks, existingChunksTotal.get()));
 
                 if (quickOnly) {
+                    completed = true;
                     return;
                 }
 
@@ -516,6 +544,7 @@ public class ChunkProcessor {
                     webServerManager.flushPendingBatchesNow();
                 }
 
+                completed = isRunning.get();
                 long totalTimeSec = Math.max(1, (System.currentTimeMillis() - startTimeMs) / 1000);
                 sendFeedback(sender, LanguageUtil.msg(config,
                         "§aСканирование завершено за %d сек! Найдено кандидатов: %d (обработано файлов: %d).",
@@ -527,6 +556,8 @@ public class ChunkProcessor {
                         "Critical error during scan: " + e.getMessage()), e);
             } finally {
                 pool.shutdownNow();
+                recordRun(quickOnly || "QUICK_MAP".equals(currentPhase) ? "MAP" : "SCAN", runStartedMs, totalTasks, completed);
+                plugin.saveMap();
                 currentPhase = "IDLE";
                 isRunning.set(false);
                 if (webServerManager != null && webServerManager.isRunning()) {
@@ -665,10 +696,21 @@ public class ChunkProcessor {
                 while (isRunning.get()) {
                     pass++;
                     if (pass > 1) resetCycleCounters();
-                    runCleanupPass(sender, preview, pass);
+                    currentPass = pass;
+                    nextPassAtMs = 0;
+                    long passStartedMs = System.currentTimeMillis();
+                    int total = runCleanupPass(sender, preview, pass);
+                    boolean passCompleted = isRunning.get();
+                    recordRun(preview ? "PREVIEW" : "CLEAN", passStartedMs, total, passCompleted);
+                    if (tracker != null && passCompleted) tracker.markLive();
+                    plugin.saveMap();
                     int repeat = config.getPreviewRepeatSeconds();
                     if (!preview || repeat <= 0) break;
                     long until = System.currentTimeMillis() + repeat * 1000L;
+                    nextPassAtMs = until;
+                    if (webServerManager != null && webServerManager.isRunning()) {
+                        webServerManager.broadcastStatus();
+                    }
                     while (isRunning.get() && System.currentTimeMillis() < until) {
                         LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(200));
                     }
@@ -679,6 +721,7 @@ public class ChunkProcessor {
                         "Critical error during processing: " + e.getMessage()), e);
             } finally {
                 currentPhase = "IDLE";
+                nextPassAtMs = 0;
                 isRunning.set(false);
                 if (webServerManager != null && webServerManager.isRunning()) {
                     webServerManager.flushPendingBatchesNow();
@@ -688,15 +731,19 @@ public class ChunkProcessor {
         });
     }
 
-    private void runCleanupPass(CommandSender sender, boolean preview, int pass) {
+    /** Runs one cleanup pass over every region file; returns the number of region files found. */
+    private int runCleanupPass(CommandSender sender, boolean preview, int pass) {
             long lastProgressReport = System.currentTimeMillis();
+            long lastWebProgress = 0;
             AtomicLong fileErrors = new AtomicLong(0);
             long minInhabited = config.getMinInhabitedTime();
             // in preview, later passes only update the map; the chat/console summary is sent for the first pass
             boolean report = !preview || pass == 1;
 
             {
+                currentTotalFiles = 0;
                 List<RegionTask> tasks = collectRuntimeRegionTasks();
+                currentTotalFiles = tasks.size();
                 for (RegionTask task : tasks) {
                     if (!isRunning.get()) break;
                     try {
@@ -718,14 +765,16 @@ public class ChunkProcessor {
 
                     long now = System.currentTimeMillis();
                     long intervalMs = config.getProgressFeedbackSeconds() * 1000L;
+                    if (now - lastWebProgress >= 1000L && webServerManager != null && webServerManager.isRunning()) {
+                        lastWebProgress = now;
+                        double webSpeed = (double) currentCycleFiles.get() / Math.max(1, (now - startTimeMs) / 1000);
+                        webServerManager.broadcastProgress(currentCycleFiles.get(), currentCycleDeleted.get(),
+                                currentCycleSkipped.get(), webSpeed, 0);
+                    }
                     if (now - lastProgressReport >= intervalMs) {
                         lastProgressReport = now;
                         long elapsedSec = Math.max(1, (now - startTimeMs) / 1000);
                         double speed = (double) currentCycleFiles.get() / elapsedSec;
-                        if (webServerManager != null && webServerManager.isRunning()) {
-                            webServerManager.broadcastProgress(currentCycleFiles.get(), currentCycleDeleted.get(),
-                                    currentCycleSkipped.get(), speed, 0);
-                        }
                         if (report && config.isProgressFeedbackEnabled()) {
                             sendFeedback(sender, LanguageUtil.msg(config,
                                     "§eПрогресс: %d/%d файлов | Удалено: %d | Пропущено: %d | Скорость: %.1f рег/сек",
@@ -744,7 +793,7 @@ public class ChunkProcessor {
                 }
 
                 if (!report) {
-                    return;
+                    return tasks.size();
                 }
                 if (preview) {
                     sendFeedback(sender, LanguageUtil.msg(config,
@@ -771,6 +820,7 @@ public class ChunkProcessor {
                             "§cНе удалось обработать файлов: " + fileErrors.get() + " (подробности в консоли).",
                             "§cFiles that could not be processed: " + fileErrors.get() + " (details in the console)."));
                 }
+                return tasks.size();
             }
     }
 

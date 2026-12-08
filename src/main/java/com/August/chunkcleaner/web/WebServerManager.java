@@ -514,6 +514,8 @@ public class WebServerManager {
             case "clear_map" -> {
                 pendingRegionBatches.clear();
                 tracker.clear();
+                tracker.setLastRun(null);
+                plugin.deleteSavedMap();
                 broadcastStatus();
                 sendResponse(exchange, 200, "application/json", "{\"status\":\"ok\",\"action\":\"clear_map\"}");
             }
@@ -721,7 +723,7 @@ public class WebServerManager {
                 ",\"skipped\":" + skipped + ",\"speed\":" + String.format(Locale.US, "%.1f", speed) +
                 ",\"eta\":" + etaSec + ",\"kept\":" + tracker.getGlobalKept() +
                 ",\"candidates\":" + tracker.getGlobalCandidates() +
-                ",\"existing\":" + tracker.getGlobalExisting() + "}";
+                ",\"existing\":" + tracker.getGlobalExisting() + ",\"run\":" + buildRunJson() + "}";
         broadcastSse("progress", json);
     }
 
@@ -756,6 +758,35 @@ public class WebServerManager {
         }
     }
 
+    /**
+     * The run in progress for the status bar: phase, files done / total, elapsed and estimated remaining time
+     * (computed here so the browser's clock does not matter), counters, preview pass. {@code null} when idle.
+     */
+    private String buildRunJson() {
+        if (processor == null || !processor.isRunning()) return "null";
+        long now = System.currentTimeMillis();
+        long started = processor.getPhaseStartedMs();
+        long elapsedMs = started > 0 ? Math.max(0, now - started) : 0;
+        long files = processor.getCurrentCycleFiles();
+        int total = processor.getCurrentTotalFiles();
+        long nextPassAt = processor.getNextPassAtMs();
+        long etaSec = -1;
+        if (total > 0 && files > 0 && files < total && elapsedMs >= 2000 && nextPassAt == 0) {
+            etaSec = Math.round((double) (total - files) * elapsedMs / files / 1000.0);
+        }
+        boolean scan = processor.isDryRunCurrent();
+        return "{\"phase\":\"" + processor.getCurrentPhase() + "\"" +
+                ",\"files\":" + files +
+                ",\"totalFiles\":" + total +
+                ",\"elapsedMs\":" + elapsedMs +
+                ",\"etaSec\":" + etaSec +
+                ",\"candidates\":" + processor.getCurrentCycleCandidates() +
+                ",\"deleted\":" + (scan ? 0 : processor.getCurrentCycleDeleted()) +
+                ",\"skipped\":" + (scan ? 0 : processor.getCurrentCycleSkipped()) +
+                ",\"pass\":" + processor.getCurrentPass() +
+                ",\"nextPassInMs\":" + (nextPassAt > 0 ? Math.max(0, nextPassAt - now) : 0) + "}";
+    }
+
     private String buildStatusJson() {
         boolean running = processor != null && processor.isRunning();
         boolean dryRun = processor != null && processor.isDryRunCurrent();
@@ -777,6 +808,12 @@ public class WebServerManager {
                 .append("\"totalDeleted\":").append(cycleDeleted).append(',')
                 .append("\"totalExisting\":").append(tracker.getGlobalExisting()).append(',')
                 .append("\"totalRegions\":").append(tracker.getTotalRegionsCount()).append(',')
+                .append("\"restoredFrom\":").append(tracker.getRestoredFrom()).append(',')
+                .append("\"run\":").append(buildRunJson()).append(',')
+                .append("\"lastRun\":");
+        RunSummary lastRun = tracker.getLastRun();
+        if (lastRun != null) lastRun.appendJson(sb); else sb.append("null");
+        sb.append(',')
                 .append("\"worlds\":[");
 
         boolean first = true;

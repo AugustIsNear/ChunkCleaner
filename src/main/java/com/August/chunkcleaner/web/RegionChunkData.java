@@ -62,6 +62,10 @@ public class RegionChunkData {
         this.existingCount = exist;
     }
 
+    public synchronized byte[] copyStates() {
+        return states.clone();
+    }
+
     public synchronized String toBase64() {
         return Base64.getEncoder().encodeToString(states);
     }

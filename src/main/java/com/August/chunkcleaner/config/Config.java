@@ -118,5 +118,8 @@ public record Config(ChunkCleanerPlugin plugin) {
         plugin.getConfig().set("web.auto_start_on_scan", autoStart);
         plugin.saveConfig();
     }
-}
 
+    public boolean isPersistMap() {
+        return plugin.getConfig().getBoolean("web.persist_map", true);
+    }
+}

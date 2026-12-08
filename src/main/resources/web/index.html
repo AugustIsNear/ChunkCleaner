@@ -287,6 +287,61 @@
             font-size: 12px;
         }
 
+        #scan-bar {
+            position: absolute;
+            top: 70px;
+            left: 12px;
+            z-index: 100;
+            width: min(560px, calc(100% - 240px));
+            padding: 8px 12px;
+            background: var(--bg-panel);
+            backdrop-filter: blur(10px);
+            border: 1px solid var(--border);
+            border-radius: 8px;
+            font-size: 12px;
+            display: flex;
+            flex-direction: column;
+            gap: 6px;
+        }
+        #scan-bar .sb-head {
+            display: flex;
+            align-items: baseline;
+            justify-content: space-between;
+            gap: 10px;
+        }
+        #sb-title { font-weight: 600; }
+        #sb-pct { font-family: monospace; color: var(--text-dim); }
+        #scan-bar .sb-track {
+            height: 6px;
+            border-radius: 3px;
+            background: rgba(148, 163, 184, 0.15);
+            overflow: hidden;
+        }
+        #sb-fill {
+            height: 100%;
+            width: 0;
+            background: #38bdf8;
+            transition: width 0.4s ease;
+        }
+        #sb-fill.indeterminate {
+            width: 30% !important;
+            animation: sb-slide 1.2s ease-in-out infinite;
+        }
+        @keyframes sb-slide {
+            0% { transform: translateX(-100%); }
+            100% { transform: translateX(340%); }
+        }
+        #scan-bar.phase-SCAN #sb-fill { background: var(--color-candidate); }
+        #scan-bar.phase-PREVIEW #sb-fill { background: var(--color-would-delete); }
+        #scan-bar.phase-CLEAN #sb-fill { background: var(--color-deleted); }
+        #scan-bar .sb-line {
+            color: var(--text-dim);
+            font-variant-numeric: tabular-nums;
+            line-height: 1.45;
+        }
+        #scan-bar .sb-line b { color: var(--text); font-weight: 600; }
+        #scan-bar .sb-warn { color: var(--color-protected); }
+
         .legend-tag {
             display: inline-flex;
             align-items: center;
@@ -474,6 +529,16 @@
     </header>
 
     <canvas id="map-canvas"></canvas>
+
+    <div id="scan-bar" aria-live="polite">
+        <div class="sb-head">
+            <span id="sb-title">Ожидание</span>
+            <span id="sb-pct"></span>
+        </div>
+        <div class="sb-track" id="sb-track" hidden><div id="sb-fill"></div></div>
+        <div class="sb-line" id="sb-line1"></div>
+        <div class="sb-line" id="sb-line2"></div>
+    </div>
 
     <div id="players-panel">
         <h3>Игроки онлайн</h3>
@@ -1424,6 +1489,13 @@
             if (data.existing !== undefined) document.getElementById('cnt-exi').textContent = data.existing;
             if (data.skipped !== undefined) document.getElementById('cnt-skp').textContent = data.skipped;
             updateForecastCounts();
+            if (data.run !== undefined) {
+                scanInfo.run = data.run;
+                scanInfo.speed = data.speed;
+                scanInfo.existing = data.existing;
+                scanInfo.receivedAt = Date.now();
+                renderScanBar();
+            }
         });
 
         evtSource.addEventListener('players', (e) => {
@@ -1475,7 +1547,132 @@
         };
     }
 
+    // ---- scan status bar ----
+    const scanInfo = { run: null, lastRun: null, restoredFrom: 0, totalRegions: 0, existing: 0, speed: null, receivedAt: Date.now() };
+    const PHASE_NAMES = { QUICK_MAP: "Быстрая карта", SCAN: "Сканирование (InhabitedTime)", PREVIEW: "Предпросмотр очистки", CLEAN: "Очистка" };
+    const KIND_NAMES = { MAP: "Быстрая карта", SCAN: "Скан", PREVIEW: "Предпросмотр", CLEAN: "Очистка" };
+    const fmtN = (n) => Number(n || 0).toLocaleString('ru-RU');
+    function fmtDur(ms) {
+        let s = Math.max(0, Math.round(ms / 1000));
+        const h = Math.floor(s / 3600); s -= h * 3600;
+        const m = Math.floor(s / 60); s -= m * 60;
+        return (h > 0 ? h + ":" + String(m).padStart(2, "0") : m) + ":" + String(s).padStart(2, "0");
+    }
+    function fmtTime(ms) {
+        const d = new Date(ms);
+        const today = new Date();
+        const t = d.toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' });
+        return d.toDateString() === today.toDateString() ? "сегодня " + t
+            : d.toLocaleDateString('ru-RU', { day: '2-digit', month: '2-digit' }) + " " + t;
+    }
+    function setLine(el, parts) {
+        // parts: [label, value] pairs or plain strings; built with textContent only
+        el.replaceChildren();
+        parts.filter(Boolean).forEach((p, i) => {
+            if (i > 0) el.append(" · ");
+            if (Array.isArray(p)) {
+                if (p[0]) el.append(p[0] + " ");
+                const b = document.createElement('b');
+                b.textContent = p[1];
+                el.append(b);
+            } else {
+                el.append(p);
+            }
+        });
+    }
+    function lastRunParts(r, prefix) {
+        const parts = [[(prefix || "") + (KIND_NAMES[r.kind] || r.kind), fmtTime(r.finishedAt)], ["за", fmtDur(r.finishedAt - r.startedAt)]];
+        parts.push(r.completed ? ["файлов", fmtN(r.files)] : ["остановлен на", fmtN(r.files) + " / " + fmtN(r.totalFiles) + " файлов"]);
+        if (r.kind === "SCAN") parts.push(["кандидатов", fmtN(r.candidates)]);
+        if (r.kind === "PREVIEW") parts.push(["будут удалены", fmtN(r.deleted)]);
+        if (r.kind === "CLEAN") parts.push(["удалено", fmtN(r.deleted)]);
+        if ((r.kind === "PREVIEW" || r.kind === "CLEAN") && r.skipped > 0) parts.push(["пропущено", fmtN(r.skipped)]);
+        return parts;
+    }
+    function renderScanBar() {
+        const bar = document.getElementById('scan-bar');
+        const title = document.getElementById('sb-title');
+        const pct = document.getElementById('sb-pct');
+        const track = document.getElementById('sb-track');
+        const fill = document.getElementById('sb-fill');
+        const line1 = document.getElementById('sb-line1');
+        const line2 = document.getElementById('sb-line2');
+        const r = scanInfo.run;
+        const since = Date.now() - scanInfo.receivedAt;
+        line2.classList.remove('sb-warn');
+
+        if (r && r.nextPassInMs > 0) {
+            // preview repeat: waiting for the next pass
+            bar.className = "phase-PREVIEW";
+            title.textContent = "Предпросмотр: проход " + r.pass + " готов";
+            pct.textContent = "следующий через " + fmtDur(Math.max(0, r.nextPassInMs - since));
+            track.hidden = true;
+            setLine(line1, scanInfo.lastRun ? lastRunParts(scanInfo.lastRun) : []);
+            setLine(line2, ["Остановить: ⏹ Стоп"]);
+            return;
+        }
+        if (r) {
+            const phase = r.phase === "QUICK_MAP" ? "QUICK_MAP" : r.phase;
+            bar.className = "phase-" + phase;
+            title.textContent = (PHASE_NAMES[phase] || phase) + (r.pass > 1 ? " · проход " + r.pass : "");
+            track.hidden = false;
+            const elapsed = r.elapsedMs + since;
+            if (r.totalFiles > 0) {
+                const p = Math.min(100, r.files * 100 / r.totalFiles);
+                fill.classList.remove('indeterminate');
+                fill.style.width = p.toFixed(1) + "%";
+                pct.textContent = p.toFixed(p < 10 ? 1 : 0) + "%";
+                const eta = r.etaSec >= 0 ? Math.max(0, r.etaSec * 1000 - since) : -1;
+                setLine(line1, [
+                    ["", fmtN(r.files) + " / " + fmtN(r.totalFiles)], "файлов регионов",
+                    scanInfo.speed != null ? ["", scanInfo.speed + " рег/с"] : null,
+                    ["прошло", fmtDur(elapsed)],
+                    eta >= 0 ? ["осталось", "~" + fmtDur(eta)] : null,
+                ]);
+            } else {
+                fill.classList.add('indeterminate');
+                pct.textContent = "";
+                setLine(line1, ["поиск файлов регионов…", ["прошло", fmtDur(elapsed)]]);
+            }
+            if (phase === "QUICK_MAP") setLine(line2, [["существующих чанков", fmtN(scanInfo.existing)]]);
+            else if (phase === "SCAN") setLine(line2, [["найдено кандидатов", fmtN(r.candidates)]]);
+            else if (phase === "PREVIEW") setLine(line2, [["будут удалены", fmtN(r.deleted)], ["пропущены (заняты сервером)", fmtN(r.skipped)], "ничего не удаляется"]);
+            else setLine(line2, [["удалено", fmtN(r.deleted)], ["пропущено", fmtN(r.skipped)]]);
+            return;
+        }
+
+        bar.className = "";
+        title.textContent = "Ожидание";
+        track.hidden = true;
+        pct.textContent = "";
+        if (scanInfo.lastRun) {
+            setLine(line1, lastRunParts(scanInfo.lastRun, "Последний запуск: "));
+        } else if (scanInfo.totalRegions === 0) {
+            setLine(line1, ["Карта пуста: нажмите «⚡ Быстрая карта» или «▶ Скан»"]);
+        } else {
+            setLine(line1, []);
+        }
+        if (scanInfo.restoredFrom > 0 && scanInfo.totalRegions > 0) {
+            setLine(line2, ["Карта восстановлена из файла", ["сохранена", fmtTime(scanInfo.restoredFrom)], "мир мог измениться, запустите скан для обновления"]);
+            line2.classList.add('sb-warn');
+        } else if (scanInfo.totalRegions > 0) {
+            setLine(line2, [["регионов на карте", fmtN(scanInfo.totalRegions)]]);
+        } else {
+            setLine(line2, []);
+        }
+    }
+    setInterval(() => { if (scanInfo.run) renderScanBar(); }, 1000);
+
     function updateUIStatus(data) {
+        scanInfo.run = data.run || null;
+        scanInfo.lastRun = data.lastRun || null;
+        scanInfo.restoredFrom = data.restoredFrom || 0;
+        scanInfo.totalRegions = data.totalRegions || 0;
+        scanInfo.existing = data.totalExisting || 0;
+        if (!scanInfo.run) scanInfo.speed = null;
+        scanInfo.receivedAt = Date.now();
+        renderScanBar();
+
         const badge = document.getElementById('status-badge');
         const text = document.getElementById('status-text');
 

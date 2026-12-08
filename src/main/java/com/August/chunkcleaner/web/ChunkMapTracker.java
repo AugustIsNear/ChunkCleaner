@@ -13,6 +13,12 @@ public class ChunkMapTracker {
     private final AtomicLong globalDeleted = new AtomicLong(0);
     private final AtomicLong globalExisting = new AtomicLong(0);
 
+    /** When the map shown was loaded from disk: the time it was saved; 0 once a scan or cleanup has run. */
+    private volatile long restoredFrom = 0;
+
+    /** The last scan or cleanup pass that produced this map; null when unknown. Survives {@link #clear()}. */
+    private volatile RunSummary lastRun = null;
+
     public static long packRegion(int regX, int regZ) {
         return (((long) regX) << 32) | (regZ & 0xFFFFFFFFL);
     }
@@ -37,6 +43,28 @@ public class ChunkMapTracker {
         globalCandidates.set(0);
         globalDeleted.set(0);
         globalExisting.set(0);
+        restoredFrom = 0;
+    }
+
+    public void markRestored(long savedAtMillis) {
+        restoredFrom = savedAtMillis;
+    }
+
+    /** Called when a scan or cleanup has refreshed the map: it now shows the live state again. */
+    public void markLive() {
+        restoredFrom = 0;
+    }
+
+    public RunSummary getLastRun() {
+        return lastRun;
+    }
+
+    public void setLastRun(RunSummary lastRun) {
+        this.lastRun = lastRun;
+    }
+
+    public long getRestoredFrom() {
+        return restoredFrom;
     }
 
     public Set<String> getWorldNames() {
