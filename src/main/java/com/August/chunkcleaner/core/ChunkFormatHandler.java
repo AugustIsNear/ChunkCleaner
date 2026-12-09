@@ -60,9 +60,22 @@ public class ChunkFormatHandler {
         }
     }
 
+    /** Called before each chunk is parsed; may block to limit the chunks per second. */
+    @FunctionalInterface
+    public interface Pacer {
+        Pacer NONE = chunks -> {};
+
+        void acquire(int chunks);
+    }
+
     public static List<Vector> processAnyRegionFile(File file, Config config, boolean dryRun, byte[] outChunkStates) throws IOException {
+        return processAnyRegionFile(file, config, dryRun, outChunkStates, Pacer.NONE);
+    }
+
+    public static List<Vector> processAnyRegionFile(File file, Config config, boolean dryRun, byte[] outChunkStates,
+                                                    Pacer pacer) throws IOException {
         long min = config != null ? config.getMinInhabitedTime() : 20L;
-        ScanResult scan = scanRegionFile(file, min, outChunkStates);
+        ScanResult scan = scanRegionFile(file, min, outChunkStates, pacer);
         if (!dryRun && !scan.indices().isEmpty()) {
             if (!scan.intact()) {
                 throw new IOException("region file is partly unreadable, left untouched");
@@ -74,11 +87,16 @@ public class ChunkFormatHandler {
 
     /** Reads a region file (never writes) and lists the chunks at or below {@code minInhabitedTime}. */
     public static ScanResult scanRegionFile(File file, long minInhabitedTime, byte[] outChunkStates) throws IOException {
+        return scanRegionFile(file, minInhabitedTime, outChunkStates, Pacer.NONE);
+    }
+
+    public static ScanResult scanRegionFile(File file, long minInhabitedTime, byte[] outChunkStates, Pacer pacer) throws IOException {
         String name = file.getName();
+        if (pacer == null) pacer = Pacer.NONE;
         if (name.endsWith(".mca")) {
-            return scanMcaFile(file, minInhabitedTime, outChunkStates);
+            return scanMcaFile(file, minInhabitedTime, outChunkStates, pacer);
         } else if (name.endsWith(".b_linear")) {
-            return scanBLinearFile(file, minInhabitedTime, outChunkStates);
+            return scanBLinearFile(file, minInhabitedTime, outChunkStates, pacer);
         }
         return ScanResult.empty();
     }
@@ -259,7 +277,7 @@ public class ChunkFormatHandler {
         return null;
     }
 
-    private static ScanResult scanBLinearFile(File file, long minInhabitedTime, byte[] outChunkStates) throws IOException {
+    private static ScanResult scanBLinearFile(File file, long minInhabitedTime, byte[] outChunkStates, Pacer pacer) throws IOException {
         BLinearFile parsed = readBLinearWithRetry(file);
         if (parsed == null) return ScanResult.empty();
 
@@ -268,6 +286,7 @@ public class ChunkFormatHandler {
         for (int index = 0; index < TOTAL_CHUNKS; index++) {
             byte[] section = parsed.sections[index];
             if (section == null) continue;
+            pacer.acquire(1);
             if (isSectionCandidate(section, minInhabitedTime)) {
                 candidates.add(new Vector(index & 31, 0, (index >> 5) & 31));
                 indices.set(index);
@@ -382,7 +401,7 @@ public class ChunkFormatHandler {
     // Anvil (.mca)
     // ------------------------------------------------------------------------------------------------
 
-    private static ScanResult scanMcaFile(File file, long minInhabitedTime, byte[] outChunkStates) throws IOException {
+    private static ScanResult scanMcaFile(File file, long minInhabitedTime, byte[] outChunkStates, Pacer pacer) throws IOException {
         List<Vector> candidates = new ArrayList<>();
         BitSet indices = new BitSet(TOTAL_CHUNKS);
         boolean intact = true;
@@ -397,6 +416,7 @@ public class ChunkFormatHandler {
             for (int i = 0; i < TOTAL_CHUNKS; i++) {
                 int loc = locBuf.getInt(i * 4);
                 if (loc == 0) continue;
+                pacer.acquire(1);
 
                 long byteOffset = (long) (loc >>> 8) * SECTOR_SIZE;
                 if (byteOffset < 2L * SECTOR_SIZE || byteOffset + 5 > fileLen) {

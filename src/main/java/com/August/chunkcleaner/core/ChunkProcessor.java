@@ -70,6 +70,15 @@ public class ChunkProcessor {
     private volatile int currentPass = 0;
     private volatile long nextPassAtMs = 0;
 
+    /** Chunks read from region files per second (shared by all scan workers). */
+    private final ChunkRateLimiter readLimiter;
+    /** Same rate for the cleanup's re-checks and deletions, which run through the server's I/O and region threads. */
+    private final ChunkRateLimiter serverLimiter;
+    /** For the measured chunks/s: limiter count and time at the last sample. */
+    private volatile long rateSampleChunks = 0;
+    private volatile long rateSampleNanos = System.nanoTime();
+    private volatile double measuredChunksPerSecond = 0;
+
     /** Chunk loads/unloads during a run: a chunk used after it was checked is never deleted. */
     private final ChunkActivity activity = new ChunkActivity();
 
@@ -254,6 +263,33 @@ public class ChunkProcessor {
         this.plugin = plugin;
         this.config = config;
         this.tracker = tracker;
+        this.readLimiter = new ChunkRateLimiter(config.getMaxChunksPerSecond(), isRunning::get);
+        this.serverLimiter = new ChunkRateLimiter(config.getMaxChunksPerSecond(), isRunning::get);
+    }
+
+    /** Chunks/s limit (0 = none). Applies at once, also to a scan or cleanup that is running. Saved to the config. */
+    public void setMaxChunksPerSecond(int chunksPerSecond) {
+        int rate = Math.max(0, chunksPerSecond);
+        config.setMaxChunksPerSecond(rate);
+        readLimiter.setRate(rate);
+        serverLimiter.setRate(rate);
+    }
+
+    public int getMaxChunksPerSecond() {
+        return readLimiter.getRate();
+    }
+
+    /** Chunks read per second, averaged since the previous call (about once a second from the progress updates). */
+    public synchronized double sampleChunksPerSecond() {
+        long now = System.nanoTime();
+        long total = readLimiter.acquiredTotal();
+        long dt = now - rateSampleNanos;
+        if (dt >= 500_000_000L) {
+            measuredChunksPerSecond = (total - rateSampleChunks) * 1e9 / dt;
+            rateSampleChunks = total;
+            rateSampleNanos = now;
+        }
+        return isRunning.get() ? measuredChunksPerSecond : 0;
     }
 
     public void setWebServerManager(WebServerManager webServerManager) {
@@ -499,6 +535,7 @@ public class ChunkProcessor {
                     int found = ChunkFormatHandler.scanChunkExistence(task.file(), states);
                     if (found > 0) {
                         existingChunksTotal.addAndGet(found);
+                        readLimiter.acquire(found);
                     }
                     keepLiveStates(task.world().getName(), task.regX(), task.regZ(), states, fileStamp);
                     recordAndQueueWeb(task.world().getName(), task.regX(), task.regZ(), states);
@@ -544,7 +581,7 @@ public class ChunkProcessor {
                     }
                     byte[] chunkStates = new byte[1024];
                     long fileStamp = activity.stamp();
-                    List<Vector> badChunks = ChunkFormatHandler.processAnyRegionFile(task.file(), config, true, chunkStates);
+                    List<Vector> badChunks = ChunkFormatHandler.processAnyRegionFile(task.file(), config, true, chunkStates, readLimiter);
                     if (!badChunks.isEmpty()) {
                         currentCycleCandidates.addAndGet(badChunks.size());
                     }
@@ -869,7 +906,7 @@ public class ChunkProcessor {
 
         byte[] chunkStates = new byte[1024];
         long fileStamp = activity.stamp();
-        ChunkFormatHandler.ScanResult scan = ChunkFormatHandler.scanRegionFile(file, minInhabited, chunkStates);
+        ChunkFormatHandler.ScanResult scan = ChunkFormatHandler.scanRegionFile(file, minInhabited, chunkStates, readLimiter);
         List<Vector> candidates = scan.candidates();
         currentCycleCandidates.addAndGet(candidates.size());
         if (candidates.isEmpty() || task.serverLevel() == null) {
@@ -885,6 +922,7 @@ public class ChunkProcessor {
         List<long[]> confirmed = new ArrayList<>();
         for (int start = 0; start < candidates.size() && isRunning.get(); start += REVALIDATE_WINDOW) {
             List<Vector> window = candidates.subList(start, Math.min(candidates.size(), start + REVALIDATE_WINDOW));
+            serverLimiter.acquire(window.size());
             // any load/unload after this stamp means the re-read below may already be out of date
             long readStamp = activity.stamp();
             List<CompletableFuture<Long>> futures = new ArrayList<>(window.size());
@@ -928,6 +966,7 @@ public class ChunkProcessor {
         List<long[]> deleted = Collections.synchronizedList(new ArrayList<>());
         CountDownLatch latch = new CountDownLatch(confirmed.size());
         for (long[] c : confirmed) {
+            serverLimiter.acquire(1);
             int x = (int) c[0];
             int z = (int) c[1];
             int localIndex = (int) c[2];

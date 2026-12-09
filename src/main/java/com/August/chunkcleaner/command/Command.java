@@ -51,6 +51,7 @@ public record Command(ChunkCleanerPlugin plugin, ChunkProcessor processor,
             case "mode" -> handleMode(sender, args, 1);
             case "deletion", "delete-mode" -> handleDeletion(sender, args, 1);
             case "delay" -> handleDelay(sender, args, 1);
+            case "speed" -> handleSpeed(sender, args, 1);
             case "feedback" -> handleFeedback(sender, args, 1);
             case "lang", "language" -> handleLanguage(sender, args, 1);
 
@@ -107,6 +108,7 @@ public record Command(ChunkCleanerPlugin plugin, ChunkProcessor processor,
                     "§e/cclean settings delay <мс> §7(текущая: §a%d мс§7)",
                     "§e/cclean settings delay <ms> §7(current: §a%d ms§7)",
                     config.getRegionDelayMs()));
+            sender.sendMessage(speedUsage());
             sender.sendMessage(LanguageUtil.msg(config,
                     "§e/cclean settings feedback <true|false|сек> §7(статус: §a%s§7, §a%d сек§7)",
                     "§e/cclean settings feedback <true|false|sec> §7(status: §a%s§7, §a%d sec§7)",
@@ -124,11 +126,12 @@ public record Command(ChunkCleanerPlugin plugin, ChunkProcessor processor,
             case "mode" -> handleMode(sender, args, 2);
             case "deletion", "delete-mode" -> handleDeletion(sender, args, 2);
             case "delay" -> handleDelay(sender, args, 2);
+            case "speed" -> handleSpeed(sender, args, 2);
             case "feedback" -> handleFeedback(sender, args, 2);
             case "lang", "language" -> handleLanguage(sender, args, 2);
             default -> sender.sendMessage(LanguageUtil.msg(config,
-                    "§eИспользование: §f/cclean settings <time|mode|deletion|delay|feedback|language> [значение]",
-                    "§eUsage: §f/cclean settings <time|mode|deletion|delay|feedback|language> [value]"));
+                    "§eИспользование: §f/cclean settings <time|mode|deletion|delay|speed|feedback|language> [значение]",
+                    "§eUsage: §f/cclean settings <time|mode|deletion|delay|speed|feedback|language> [value]"));
         }
     }
 
@@ -211,6 +214,42 @@ public record Command(ChunkCleanerPlugin plugin, ChunkProcessor processor,
                     "§eUsage: §f/cclean deletion <preview|delete> §7(current: §a%s§7)",
                     config.getDeletionMode().toLowerCase()));
         }
+    }
+
+    private String speedUsage() {
+        int rate = processor.getMaxChunksPerSecond();
+        return LanguageUtil.msg(config,
+                "§e/cclean settings speed <чанков/сек> §7(текущая: §a%s§7; 0 = без ограничения)",
+                "§e/cclean settings speed <chunks/sec> §7(current: §a%s§7; 0 = unlimited)",
+                rate == 0 ? LanguageUtil.msg(config, "без ограничения", "unlimited") : String.valueOf(rate));
+    }
+
+    /** Chunks per second for scans and cleanups; applies at once, also to a run in progress. */
+    private void handleSpeed(CommandSender sender, String[] args, int valIdx) {
+        if (args.length <= valIdx) {
+            sender.sendMessage(speedUsage());
+            return;
+        }
+        int rate;
+        try {
+            rate = Integer.parseInt(args[valIdx]);
+        } catch (NumberFormatException e) {
+            rate = -1;
+        }
+        if (rate < 0 || rate > 1_000_000) {
+            sender.sendMessage(LanguageUtil.msg(config,
+                    "§cУкажите число чанков в секунду от 0 до 1000000 (0 = без ограничения)!",
+                    "§cPlease specify chunks per second from 0 to 1000000 (0 = unlimited)!"));
+            return;
+        }
+        processor.setMaxChunksPerSecond(rate);
+        if (webServerManager != null && webServerManager.isRunning()) {
+            webServerManager.broadcastStatus();
+        }
+        sender.sendMessage(rate == 0
+                ? LanguageUtil.msg(config, "§aСкорость: без ограничения.", "§aSpeed: unlimited.")
+                : LanguageUtil.msg(config, "§aСкорость: не больше %d чанков/сек (применяется сразу).",
+                        "§aSpeed: at most %d chunks/sec (applies immediately).", rate));
     }
 
     private void handleDelay(CommandSender sender, String[] args, int valIdx) {
@@ -472,8 +511,8 @@ public record Command(ChunkCleanerPlugin plugin, ChunkProcessor processor,
                 "§e/cclean process <map|scan|start|stop|status> §7- Управление процессом очистки",
                 "§e/cclean process <map|scan|start|stop|status> §7- Cleanup process management"));
         sender.sendMessage(LanguageUtil.msg(config,
-                "§e/cclean settings <time|mode|delay|feedback|language> §7- Настройки плагина",
-                "§e/cclean settings <time|mode|delay|feedback|language> §7- Plugin settings"));
+                "§e/cclean settings <time|mode|delay|speed|feedback|language> §7- Настройки плагина",
+                "§e/cclean settings <time|mode|delay|speed|feedback|language> §7- Plugin settings"));
         sender.sendMessage(LanguageUtil.msg(config,
                 "§e/cclean web <start|stop|status|port|host|autostart> §7- Управление веб-картой",
                 "§e/cclean web <start|stop|status|port|host|autostart> §7- Web map server management"));
@@ -499,7 +538,7 @@ public record Command(ChunkCleanerPlugin plugin, ChunkProcessor processor,
                         Arrays.asList("map", "scan", "start", "stop", "status"),
                         completions);
                 case "settings", "setting" -> StringUtil.copyPartialMatches(args[1],
-                        Arrays.asList("time", "mode", "deletion", "delay", "feedback", "language"),
+                        Arrays.asList("time", "mode", "deletion", "delay", "speed", "feedback", "language"),
                         completions);
                 case "deletion" -> StringUtil.copyPartialMatches(args[1],
                         Arrays.asList("preview", "delete"), completions);
@@ -524,6 +563,8 @@ public record Command(ChunkCleanerPlugin plugin, ChunkProcessor processor,
                                 Arrays.asList("preview", "delete"), completions);
                         case "delay" -> StringUtil.copyPartialMatches(args[2],
                                 Arrays.asList("0", "5", "10", "20"), completions);
+                        case "speed" -> StringUtil.copyPartialMatches(args[2],
+                                Arrays.asList("0", "200", "500", "1000", "2000", "5000"), completions);
                         case "feedback" -> StringUtil.copyPartialMatches(args[2],
                                 Arrays.asList("true", "false", "5", "10", "20", "30", "60"), completions);
                         case "lang", "language" -> StringUtil.copyPartialMatches(args[2],

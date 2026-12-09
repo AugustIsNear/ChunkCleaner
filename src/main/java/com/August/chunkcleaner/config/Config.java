@@ -65,6 +65,16 @@ public record Config(ChunkCleanerPlugin plugin) {
         plugin.saveConfig();
     }
 
+    /** Most chunks per second a scan or cleanup reads (0 = no limit). */
+    public int getMaxChunksPerSecond() {
+        return Math.max(0, plugin.getConfig().getInt("max_chunks_per_second", 0));
+    }
+
+    public void setMaxChunksPerSecond(int chunksPerSecond) {
+        plugin.getConfig().set("max_chunks_per_second", Math.max(0, chunksPerSecond));
+        plugin.saveConfig();
+    }
+
     public boolean isProgressFeedbackEnabled() {
         return plugin.getConfig().getBoolean("progress_feedback_enabled", true);
     }

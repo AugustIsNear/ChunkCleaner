@@ -225,6 +225,28 @@
 
         .header-actions button { white-space: nowrap; }
 
+        .speed-box {
+            display: flex;
+            align-items: center;
+            gap: 4px;
+            font-size: 12px;
+            color: var(--text-dim);
+            white-space: nowrap;
+        }
+        .speed-box input {
+            width: 72px;
+            background: #0f172a;
+            color: #f8fafc;
+            border: 1px solid var(--border);
+            padding: 4px 6px;
+            border-radius: 6px;
+            font-size: 12px;
+            outline: none;
+        }
+        .speed-box input:focus { border-color: #3b82f6; }
+        .speed-box select { padding: 4px 4px; }
+        .speed-box.saved input { border-color: #22c55e; }
+
         .mode-switch {
             display: inline-flex;
             border: 1px solid var(--border);
@@ -518,6 +540,19 @@
         <div class="header-actions">
             <button class="btn-map" id="btn-map" title="Мгновенная карта всех существующих чанков без разбора NBT">⚡ Быстрая карта</button>
             <button class="btn-scan" id="btn-scan" title="Быстрая карта + проверка InhabitedTime без удаления">▶ Скан</button>
+            <div class="speed-box" id="speed-box" title="Максимум чанков в секунду для скана и очистки (0 = без ограничения). Меняется сразу, в том числе во время работы. Уменьшите, если падает TPS.">
+                <label for="speed-input">Скорость:</label>
+                <input id="speed-input" type="number" min="0" max="1000000" step="100" placeholder="∞" inputmode="numeric">
+                <select id="speed-preset" aria-label="Готовые значения скорости">
+                    <option value="">чанк/с</option>
+                    <option value="200">200</option>
+                    <option value="500">500</option>
+                    <option value="1000">1000</option>
+                    <option value="2000">2000</option>
+                    <option value="5000">5000</option>
+                    <option value="0">без лимита</option>
+                </select>
+            </div>
             <div class="mode-switch" title="Предпросмотр: очистка только показывает, что будет удалено. Удаление: очистка удаляет чанки.">
                 <button id="mode-preview" class="mode-preview active">👁 Просмотр</button>
                 <button id="mode-delete" class="mode-delete">🗑 Удаление</button>
@@ -1482,7 +1517,7 @@
 
         evtSource.addEventListener('progress', (e) => {
             const data = JSON.parse(e.data);
-            document.getElementById('speed-indicator').textContent = `${data.speed} рег/с`;
+            document.getElementById('speed-indicator').textContent = `${data.speed} рег/с · ${data.chunkSpeed ?? 0} чанк/с`;
             if (data.kept !== undefined) document.getElementById('cnt-kpt').textContent = data.kept;
             if (data.candidates !== undefined) document.getElementById('cnt-can').textContent = data.candidates;
             if (data.deleted !== undefined) document.getElementById('cnt-del').textContent = data.deleted;
@@ -1492,6 +1527,7 @@
             if (data.run !== undefined) {
                 scanInfo.run = data.run;
                 scanInfo.speed = data.speed;
+                scanInfo.chunkSpeed = data.chunkSpeed;
                 scanInfo.existing = data.existing;
                 scanInfo.receivedAt = Date.now();
                 renderScanBar();
@@ -1548,7 +1584,7 @@
     }
 
     // ---- scan status bar ----
-    const scanInfo = { run: null, lastRun: null, restoredFrom: 0, totalRegions: 0, existing: 0, speed: null, receivedAt: Date.now() };
+    const scanInfo = { run: null, lastRun: null, restoredFrom: 0, totalRegions: 0, existing: 0, speed: null, chunkSpeed: null, maxChunks: 0, receivedAt: Date.now() };
     const PHASE_NAMES = { QUICK_MAP: "Быстрая карта", SCAN: "Сканирование (InhabitedTime)", PREVIEW: "Предпросмотр очистки", CLEAN: "Очистка" };
     const KIND_NAMES = { MAP: "Быстрая карта", SCAN: "Скан", PREVIEW: "Предпросмотр", CLEAN: "Очистка" };
     const fmtN = (n) => Number(n || 0).toLocaleString('ru-RU');
@@ -1626,6 +1662,7 @@
                 setLine(line1, [
                     ["", fmtN(r.files) + " / " + fmtN(r.totalFiles)], "файлов регионов",
                     scanInfo.speed != null ? ["", scanInfo.speed + " рег/с"] : null,
+                    scanInfo.chunkSpeed != null ? ["", fmtN(scanInfo.chunkSpeed) + " чанк/с" + (scanInfo.maxChunks > 0 ? " (лимит " + fmtN(scanInfo.maxChunks) + ")" : "")] : null,
                     ["прошло", fmtDur(elapsed)],
                     eta >= 0 ? ["осталось", "~" + fmtDur(eta)] : null,
                 ]);
@@ -1669,7 +1706,8 @@
         scanInfo.restoredFrom = data.restoredFrom || 0;
         scanInfo.totalRegions = data.totalRegions || 0;
         scanInfo.existing = data.totalExisting || 0;
-        if (!scanInfo.run) scanInfo.speed = null;
+        if (!scanInfo.run) { scanInfo.speed = null; scanInfo.chunkSpeed = null; }
+        if (data.maxChunksPerSecond !== undefined) applySpeedLimit(data.maxChunksPerSecond);
         scanInfo.receivedAt = Date.now();
         renderScanBar();
 
@@ -1798,6 +1836,47 @@
             alert("Ошибка выполнения: " + e.message);
         }
     }
+
+    // chunks/s limit: applies at once on the server, also to a running scan or cleanup
+    const speedInput = document.getElementById('speed-input');
+    const speedPreset = document.getElementById('speed-preset');
+    function applySpeedLimit(rate) {
+        scanInfo.maxChunks = rate;
+        if (document.activeElement !== speedInput) speedInput.value = rate > 0 ? rate : "";
+    }
+    async function setSpeedLimit(raw) {
+        const text = String(raw).trim();
+        const rate = text === "" ? 0 : Number(text);
+        if (!Number.isInteger(rate) || rate < 0 || rate > 1000000) {
+            alert("Скорость: целое число чанков в секунду от 0 до 1000000 (0 или пусто = без ограничения)");
+            applySpeedLimit(scanInfo.maxChunks || 0);
+            return;
+        }
+        try {
+            const res = await fetch('/api/action', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ action: 'set_speed', value: String(rate) })
+            });
+            const data = await res.json();
+            if (data.maxChunksPerSecond !== undefined) {
+                speedInput.blur();
+                applySpeedLimit(data.maxChunksPerSecond);
+                const box = document.getElementById('speed-box');
+                box.classList.add('saved');
+                setTimeout(() => box.classList.remove('saved'), 800);
+                if (scanInfo.run) renderScanBar();
+            }
+        } catch (e) {
+            alert("Ошибка выполнения: " + e.message);
+        }
+    }
+    speedInput.addEventListener('change', () => setSpeedLimit(speedInput.value));
+    speedInput.addEventListener('keydown', (e) => { if (e.key === 'Enter') speedInput.blur(); });
+    speedPreset.addEventListener('change', () => {
+        if (speedPreset.value !== "") setSpeedLimit(speedPreset.value);
+        speedPreset.value = "";
+    });
 
     document.getElementById('mode-preview').onclick = () => setDeletionMode("PREVIEW");
     document.getElementById('mode-delete').onclick = () => setDeletionMode("DELETE");

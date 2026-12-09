@@ -42,6 +42,12 @@ preview_repeat_seconds: 30
 # Recommended 5-15 ms for huge worlds.
 region_delay_ms: 10
 
+# Максимум чанков в секунду при сканировании и очистке (0 = без ограничения).
+# Уменьшите, если во время скана падает TPS. Меняется на лету: веб-карта или /cclean settings speed <n>.
+# Max chunks per second read by scans and cleanups (0 = unlimited).
+# Lower it if TPS drops during a scan. Can be changed live: web map or /cclean settings speed <n>.
+max_chunks_per_second: 0
+
 # Отправка периодических отчетов о прогрессе в консоль и чат (true/false).
 # Enable periodic progress feedback in console and chat (true/false).
 progress_feedback_enabled: true

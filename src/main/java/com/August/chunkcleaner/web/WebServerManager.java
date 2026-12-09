@@ -524,6 +524,24 @@ public class WebServerManager {
                 broadcastStatus();
                 sendResponse(exchange, 200, "application/json", "{\"status\":\"ok\",\"deletionMode\":\"" + config.getDeletionMode() + "\"}");
             }
+            case "set_speed" -> {
+                // chunks per second, 0 = no limit; applies at once, also to a running scan or cleanup
+                String value = extractJsonStringField(body, "value");
+                int rate;
+                try {
+                    rate = Integer.parseInt(value == null ? "" : value.trim());
+                } catch (NumberFormatException e) {
+                    rate = -1;
+                }
+                if (rate < 0 || rate > 1_000_000) {
+                    sendResponse(exchange, 400, "application/json", "{\"error\":\"value must be 0..1000000\"}");
+                    return;
+                }
+                processor.setMaxChunksPerSecond(rate);
+                plugin.getLogger().info("Max chunks per second set to " + (rate == 0 ? "unlimited" : rate) + " from the web map");
+                broadcastStatus();
+                sendResponse(exchange, 200, "application/json", "{\"status\":\"ok\",\"maxChunksPerSecond\":" + rate + "}");
+            }
             case "shutdown" -> {
                 sendResponse(exchange, 200, "application/json", "{\"status\":\"ok\",\"action\":\"shutdown\"}");
                 plugin.getServer().getAsyncScheduler().runDelayed(plugin, _ -> stop(), 500, TimeUnit.MILLISECONDS);
@@ -699,7 +717,9 @@ public class WebServerManager {
         if (sseClients.isEmpty()) return;
         String json = "{\"files\":" + processedFiles + ",\"deleted\":" + deleted +
                 ",\"skipped\":" + skipped + ",\"speed\":" + String.format(Locale.US, "%.1f", speed) +
-                ",\"eta\":" + etaSec + ",\"kept\":" + tracker.getGlobalKept() +
+                ",\"eta\":" + etaSec + ",\"chunkSpeed\":" +
+                (processor != null ? Math.round(processor.sampleChunksPerSecond()) : 0) +
+                ",\"kept\":" + tracker.getGlobalKept() +
                 ",\"candidates\":" + tracker.getGlobalCandidates() +
                 ",\"existing\":" + tracker.getGlobalExisting() + ",\"run\":" + buildRunJson() + "}";
         broadcastSse("progress", json);
@@ -781,6 +801,7 @@ public class WebServerManager {
                 .append("\"isRunning\":").append(running).append(',')
                 .append("\"isDryRun\":").append(dryRun).append(',')
                 .append("\"deletionMode\":\"").append(config.getDeletionMode()).append("\",")
+                .append("\"maxChunksPerSecond\":").append(processor != null ? processor.getMaxChunksPerSecond() : 0).append(',')
                 .append("\"totalKept\":").append(tracker.getGlobalKept()).append(',')
                 .append("\"totalCandidates\":").append(tracker.getGlobalCandidates()).append(',')
                 .append("\"totalDeleted\":").append(cycleDeleted).append(',')
