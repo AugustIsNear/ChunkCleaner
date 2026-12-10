@@ -4,6 +4,8 @@ import com.August.chunkcleaner.ChunkCleanerPlugin;
 import com.August.chunkcleaner.config.Config;
 import com.August.chunkcleaner.core.ChunkProcessor;
 import com.sun.net.httpserver.HttpExchange;
+import org.bukkit.Bukkit;
+import org.bukkit.World;
 import com.sun.net.httpserver.HttpServer;
 
 import java.io.*;
@@ -221,6 +223,7 @@ public class WebServerManager {
         server.createContext("/api/regions", this::handleRegions);
         server.createContext("/api/regions-batch", this::handleRegionsBatch);
         server.createContext("/api/region-data", this::handleRegionData);
+        server.createContext("/api/chunk-info", this::handleChunkInfo);
         server.createContext("/api/action", this::handleAction);
     }
 
@@ -463,6 +466,51 @@ public class WebServerManager {
             sendResponse(exchange, 200, "application/json", json);
         } catch (NumberFormatException e) {
             sendResponse(exchange, 400, "application/json", "{\"error\":\"invalid numbers\"}");
+        }
+    }
+
+    /** At most this many hover lookups at once; the map asks again on the next hover. */
+    private final Semaphore chunkInfoSlots = new Semaphore(4);
+
+    /** InhabitedTime of one chunk for the hover info: {"exists","loaded","t" (ticks, -1 = no tag),"min"}. */
+    private void handleChunkInfo(HttpExchange exchange) throws IOException {
+        if (!checkAuthAndRateLimit(exchange)) {
+            return;
+        }
+        String query = exchange.getRequestURI().getQuery();
+        String worldName = getQueryParam(query, "world");
+        int x;
+        int z;
+        try {
+            x = Integer.parseInt(String.valueOf(getQueryParam(query, "x")));
+            z = Integer.parseInt(String.valueOf(getQueryParam(query, "z")));
+        } catch (NumberFormatException e) {
+            sendResponse(exchange, 400, "application/json", "{\"error\":\"invalid numbers\"}");
+            return;
+        }
+        World world = worldName == null ? null : Bukkit.getWorld(worldName);
+        // chunk coordinates inside the 30 000 000-block world limit
+        if (world == null || processor == null || Math.abs(x) > 1_875_000 || Math.abs(z) > 1_875_000) {
+            sendResponse(exchange, 400, "application/json", "{\"error\":\"invalid chunk\"}");
+            return;
+        }
+        if (!chunkInfoSlots.tryAcquire()) {
+            sendResponse(exchange, 429, "application/json", "{\"error\":\"busy\"}");
+            return;
+        }
+        try {
+            ChunkProcessor.InhabitedInfo info = processor.lookupInhabitedTime(world, x, z).get(5, TimeUnit.SECONDS);
+            sendResponse(exchange, 200, "application/json", "{\"exists\":" + info.exists() + ",\"loaded\":" + info.loaded()
+                    + ",\"t\":" + info.ticks() + ",\"min\":" + config.getMinInhabitedTime() + "}");
+        } catch (TimeoutException e) {
+            sendResponse(exchange, 504, "application/json", "{\"error\":\"timeout\"}");
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            sendResponse(exchange, 503, "application/json", "{\"error\":\"interrupted\"}");
+        } catch (Exception e) {
+            sendResponse(exchange, 500, "application/json", "{\"error\":\"lookup failed\"}");
+        } finally {
+            chunkInfoSlots.release();
         }
     }
 

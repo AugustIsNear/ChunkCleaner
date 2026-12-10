@@ -480,6 +480,7 @@
             padding: 8px 12px;
             font-size: 11px;
             pointer-events: none;
+            white-space: nowrap;
             display: none;
             flex-direction: column;
             gap: 3px;
@@ -585,6 +586,8 @@
         <div>Чанк: <b id="insp-chunk">0, 0</b></div>
         <div>Блоки: <b id="insp-blocks">[0..15, 0..15]</b></div>
         <div>Регион: <b id="insp-region">r.0.0</b></div>
+        <div>InhabitedTime: <b id="insp-inhabited">…</b></div>
+        <div id="insp-inhabited-note" style="opacity:.7;font-size:11px;"></div>
     </div>
 
     <div class="bottom-bar">
@@ -1325,6 +1328,76 @@
     const inspChunk = document.getElementById('insp-chunk');
     const inspBlocks = document.getElementById('insp-blocks');
     const inspRegion = document.getElementById('insp-region');
+    const inspInhabited = document.getElementById('insp-inhabited');
+    const inspInhabitedNote = document.getElementById('insp-inhabited-note');
+
+    // InhabitedTime is read from the server per hovered chunk (debounced, cached for a short while)
+    const inhabitedCache = new Map();
+    let inhabitedKey = null;
+    let inhabitedTimer = null;
+
+    function fmtTicks(t) {
+        let sec = Math.floor(t / 20);
+        const h = Math.floor(sec / 3600); sec -= h * 3600;
+        const m = Math.floor(sec / 60); sec -= m * 60;
+        const time = h > 0 ? `${h} ч ${m} мин` : (m > 0 ? `${m} мин ${sec} с` : `${(t / 20).toFixed(1)} с`);
+        return `${time} (${t.toLocaleString('ru-RU')} тиков)`;
+    }
+
+    let inspMouseX = 0, inspMouseY = 0;
+
+    // keep the whole box on screen; called again when the InhabitedTime text changes its size
+    function placeInspector() {
+        inspector.style.left = `${Math.max(0, Math.min(window.innerWidth - inspector.offsetWidth - 8, inspMouseX + 14))}px`;
+        inspector.style.top = `${Math.max(0, Math.min(window.innerHeight - inspector.offsetHeight - 8, inspMouseY + 14))}px`;
+    }
+
+    function showInhabited(info) {
+        fillInhabited(info);
+        if (isInspectorActive) placeInspector();
+    }
+
+    function fillInhabited(info) {
+        if (!info) { inspInhabited.textContent = "…"; inspInhabitedNote.textContent = ""; return; }
+        if (info.error) { inspInhabited.textContent = "не удалось прочитать"; inspInhabitedNote.textContent = ""; return; }
+        if (!info.exists) { inspInhabited.textContent = "нет данных"; inspInhabitedNote.textContent = "чанк не сохранён"; return; }
+        if (info.t < 0) { inspInhabited.textContent = "нет тега"; inspInhabitedNote.textContent = "такой чанк не удаляется"; return; }
+        inspInhabited.textContent = fmtTicks(info.t);
+        const rule = info.t <= info.min ? `не выше порога (${info.min} тиков): кандидат` : `выше порога (${info.min} тиков): сохраняется`;
+        inspInhabitedNote.textContent = (info.loaded ? "загружен, живое значение; " : "из сохранённых данных; ") + rule;
+    }
+
+    async function fetchInhabited(key, world, x, z) {
+        try {
+            const res = await fetch(`/api/chunk-info?world=${encodeURIComponent(world)}&x=${x}&z=${z}`);
+            if (res.status === 429) {
+                // server busy with other lookups: try again if the mouse is still on this chunk
+                setTimeout(() => { if (inhabitedKey === key) fetchInhabited(key, world, x, z); }, 300);
+                return;
+            }
+            const info = res.ok ? await res.json() : { error: true };
+            if (!info.error) inhabitedCache.set(key, { info, at: Date.now() });
+            if (inhabitedKey === key) showInhabited(info);
+        } catch (e) {
+            if (inhabitedKey === key) showInhabited({ error: true });
+        }
+    }
+
+    function requestInhabited(chunkX, chunkZ) {
+        const key = `${currentWorld},${chunkX},${chunkZ}`;
+        if (key === inhabitedKey) return;
+        inhabitedKey = key;
+        clearTimeout(inhabitedTimer);
+        const cached = inhabitedCache.get(key);
+        // a loaded chunk's time keeps growing: keep its value 5 s, a saved value 30 s
+        if (cached && Date.now() - cached.at < (cached.info.loaded ? 5000 : 30000)) {
+            showInhabited(cached.info);
+            return;
+        }
+        showInhabited(null);
+        const world = currentWorld;
+        inhabitedTimer = setTimeout(() => fetchInhabited(key, world, chunkX, chunkZ), 150);
+    }
 
     function handleInspector(mouseX, mouseY, chunkX, chunkZ) {
         const rx = Math.floor(chunkX / 32);
@@ -1370,11 +1443,13 @@
         inspChunk.textContent = `${chunkX}, ${chunkZ}`;
         inspBlocks.textContent = `[${chunkX * 16}..${chunkX * 16 + 15}, ${chunkZ * 16}..${chunkZ * 16 + 15}]`;
         inspRegion.textContent = `r.${rx}.${rz} (${localX}, ${localZ})`;
+        requestInhabited(chunkX, chunkZ);
 
         inspector.style.display = 'flex';
         isInspectorActive = true;
-        inspector.style.left = `${Math.min(window.innerWidth - 220, mouseX + 14)}px`;
-        inspector.style.top = `${Math.min(window.innerHeight - 120, mouseY + 14)}px`;
+        inspMouseX = mouseX;
+        inspMouseY = mouseY;
+        placeInspector();
     }
 
     document.querySelectorAll('.legend-tag').forEach(tag => {

@@ -231,6 +231,45 @@ public class ChunkProcessor {
         return result;
     }
 
+    /**
+     * InhabitedTime of one chunk, for the web map's hover info.
+     *
+     * @param exists false when the chunk has no saved data and is not loaded
+     * @param loaded true when the value is the live one of a loaded chunk
+     * @param ticks  InhabitedTime in ticks, or -1 when the chunk data has no InhabitedTime tag
+     */
+    public record InhabitedInfo(boolean exists, boolean loaded, long ticks) {}
+
+    /**
+     * Reads one chunk's InhabitedTime without loading the chunk: the live value on the chunk's own region thread
+     * when it is loaded, otherwise the saved value through the server's I/O (pending saves included). Read only.
+     */
+    public CompletableFuture<InhabitedInfo> lookupInhabitedTime(World world, int chunkX, int chunkZ) {
+        CompletableFuture<InhabitedInfo> out = new CompletableFuture<>();
+        ServerLevel level = ((CraftWorld) world).getHandle();
+        Bukkit.getRegionScheduler().execute(plugin, world, chunkX, chunkZ, () -> {
+            try {
+                if (world.isChunkLoaded(chunkX, chunkZ)) {
+                    out.complete(new InhabitedInfo(true, true, world.getChunkAt(chunkX, chunkZ).getInhabitedTime()));
+                    return;
+                }
+            } catch (Throwable t) {
+                out.completeExceptionally(t);
+                return;
+            }
+            readCurrentInhabitedTime(level, chunkX, chunkZ).whenComplete((ticks, thr) -> {
+                if (thr != null) {
+                    out.completeExceptionally(thr);
+                } else if (ticks == null) {
+                    out.complete(new InhabitedInfo(false, false, 0));
+                } else {
+                    out.complete(new InhabitedInfo(true, false, ticks == UNKNOWN_INHABITED_TIME ? -1 : ticks));
+                }
+            });
+        });
+        return out;
+    }
+
     private static long inhabitedTimeOf(CompoundTag tag) {
         Optional<Long> value = tag.getLong("InhabitedTime");
         if (value.isEmpty()) {
