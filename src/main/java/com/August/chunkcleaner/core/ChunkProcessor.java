@@ -12,7 +12,12 @@ import ca.spottedleaf.concurrentutil.util.Priority;
 import ca.spottedleaf.moonrise.patches.chunk_system.io.MoonriseRegionFileIO;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.server.dedicated.DedicatedServer;
+import ca.spottedleaf.moonrise.patches.chunk_system.scheduling.ChunkHolderManager;
+import ca.spottedleaf.moonrise.patches.chunk_system.scheduling.NewChunkHolder;
+import net.minecraft.server.level.FullChunkStatus;
 import net.minecraft.server.level.ServerLevel;
+import net.minecraft.server.level.Ticket;
+import net.minecraft.server.level.TicketType;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.chunk.storage.RegionFileStorage;
 import org.bukkit.Bukkit;
@@ -190,7 +195,8 @@ public class ChunkProcessor {
             if (world.isChunkLoaded(chunkX, chunkZ)) {
                 return Safety.IN_USE;
             }
-            if (serverLevel.getChunkSource().chunkMap.getUpdatingChunkIfPresent(ChunkPos.pack(chunkX, chunkZ)) != null) {
+            if (serverLevel.getChunkSource().chunkMap.getUpdatingChunkIfPresent(ChunkPos.pack(chunkX, chunkZ)) != null
+                    && !onlyHeldForTaskQueue(serverLevel, chunkX, chunkZ)) {
                 return Safety.IN_USE;
             }
             for (MoonriseRegionFileIO.RegionFileType type : ALL_IO_TYPES) {
@@ -202,6 +208,46 @@ public class ChunkProcessor {
         } catch (Throwable t) {
             return Safety.ERROR;
         }
+    }
+
+    /**
+     * Folia's region task queue keeps a ticket at the lowest level (it loads nothing) on one chunk per region
+     * section while tasks for that section are queued, including the cleanup's own checks. That ticket only keeps a
+     * chunk holder; it is not use. Read once; null if this server has no such ticket (then any holder counts as use).
+     */
+    private static final TicketType<?> TASK_QUEUE_TICKET = findTaskQueueTicket();
+
+    private static TicketType<?> findTaskQueueTicket() {
+        try {
+            Field f = Class.forName("io.papermc.paper.threadedregions.RegionizedTaskQueue").getDeclaredField("TASK_QUEUE_TICKET");
+            f.setAccessible(true);
+            return (TicketType<?>) f.get(null);
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    /**
+     * True when the chunk's holder exists only for the task queue: no ticket level that loads anything (also none
+     * spreading from neighbours), every ticket on the chunk is the task-queue ticket, nothing of the chunk is loaded,
+     * and no generation, load or save is in progress. Must run on the chunk's own thread.
+     */
+    private static boolean onlyHeldForTaskQueue(ServerLevel level, int chunkX, int chunkZ) {
+        if (TASK_QUEUE_TICKET == null) return false;
+        ChunkHolderManager manager = level.moonrise$getChunkTaskScheduler().chunkHolderManager;
+        NewChunkHolder holder = manager.getChunkHolder(chunkX, chunkZ);
+        if (holder == null) return true; // the holder went away in the meantime
+        if (holder.getTicketLevel() < ChunkHolderManager.MAX_TICKET_LEVEL) return false;
+        if (holder.getChunkStatus() != FullChunkStatus.INACCESSIBLE) return false;
+        if (holder.getCurrentChunk() != null || holder.getPoiChunk() != null || holder.getEntityChunk() != null) return false;
+        if (holder.getRequestedGenStatus() != null || holder.getCurrentGenStatus() != null) return false;
+        for (MoonriseRegionFileIO.RegionFileType type : ALL_IO_TYPES) {
+            if (holder.getUnloadTask(type) != null) return false;
+        }
+        for (Ticket<?> ticket : manager.getTicketsAt(chunkX, chunkZ)) {
+            if (ticket.getType() != TASK_QUEUE_TICKET) return false;
+        }
+        return true;
     }
 
     private static boolean isChunkSafeToDelete(World world, ServerLevel serverLevel, int chunkX, int chunkZ) {
@@ -902,8 +948,10 @@ public class ChunkProcessor {
                         double speed = (double) currentCycleFiles.get() / elapsedSec;
                         if (report && config.isProgressFeedbackEnabled()) {
                             sendFeedback(sender, LanguageUtil.msg(config,
-                                    "§eПрогресс: %d/%d файлов | Удалено: %d | Пропущено: %d | Скорость: %.1f рег/сек",
-                                    "§eProgress: %d/%d files | Deleted: %d | Skipped: %d | Speed: %.1f reg/sec",
+                                    preview ? "§eПрогресс предпросмотра: %d/%d файлов | Будет удалено: %d | Пропущено: %d | Скорость: %.1f рег/сек"
+                                            : "§eПрогресс: %d/%d файлов | Удалено: %d | Пропущено: %d | Скорость: %.1f рег/сек",
+                                    preview ? "§ePreview progress: %d/%d files | Would delete: %d | Skipped: %d | Speed: %.1f reg/sec"
+                                            : "§eProgress: %d/%d files | Deleted: %d | Skipped: %d | Speed: %.1f reg/sec",
                                     currentCycleFiles.get(), tasks.size(), currentCycleDeleted.get(),
                                     currentCycleSkipped.get(), speed));
                         }
