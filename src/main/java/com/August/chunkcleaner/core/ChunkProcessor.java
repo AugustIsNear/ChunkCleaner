@@ -407,11 +407,24 @@ public class ChunkProcessor {
 
         String modeName = "QUICK_MAP".equals(currentPhase)
                 ? LanguageUtil.msg(config, "Быстрая карта", "Quick Map")
+                : "PREVIEW".equals(currentPhase)
+                ? LanguageUtil.msg(config, "Предпросмотр очистки", "Cleanup preview")
                 : (isDryRunCurrent
                 ? LanguageUtil.msg(config, "Сканирование", "Scan")
                 : LanguageUtil.msg(config, "Runtime Очистка", "Runtime Cleanup"));
 
-        if (isDryRunCurrent) {
+        if ("PREVIEW".equals(currentPhase)) {
+            // a preview counts chunks it would delete in the same counter; nothing is deleted
+            sendFeedback(sender, LanguageUtil.msg(config,
+                    "§eРежим: %s | Обработано файлов: %d | Будет удалено: %d | Пропущено в памяти: %d | Скорость: %.1f файлов/сек | Ничего не удаляется",
+                    "§eMode: %s | Files processed: %d | Would delete: %d | Skipped in memory: %d | Speed: %.1f files/sec | Nothing is deleted",
+                    modeName,
+                    currentCycleFiles.get(),
+                    currentCycleDeleted.get(),
+                    currentCycleSkipped.get(),
+                    speed
+            ));
+        } else if (isDryRunCurrent) {
             sendFeedback(sender, LanguageUtil.msg(config,
                     "§eРежим: %s | Обработано файлов: %d | Найдено кандидатов: %d | Скорость: %.1f файлов/сек",
                     "§eMode: %s | Files processed: %d | Found candidates: %d | Speed: %.1f files/sec",
